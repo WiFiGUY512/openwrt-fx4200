@@ -8,6 +8,12 @@ are not in this repository), with the cellular driver as the package kmod-qcom-i
 see GAPS.md). No sign-off tag: the owner reviews,
 signs and sends (see ../UPSTREAM.md). Subjects follow each subsystem's own style.
 
+Checked on 2026-12-27: all 26 apply in the order of the table below to an untouched Linux 6.18.68 with
+`git apply`, which takes no fuzz, and without whitespace complaints. The target's copies
+(`../openwrt/target/linux/qualcommmdm/patches-6.18/`, 0001 to 0026) apply the same way and leave the same 41
+files, byte for byte; the three backports then apply on top. That is a check of the files as published, not
+a new build.
+
 | File | Subject | What and why | Open before sending, or the script that makes the patch |
 |---|---|---|---|
 | 0003 | dt-bindings: phy: qcom,sc8280xp-qmp-pcie-phy: Add SDX75 PHYs | Names for the chip's three PCIe PHYs: Gen4 two lanes (5 clocks), Gen3 two lanes and Gen3 one lane (6 clocks, with pipediv2). | none |
