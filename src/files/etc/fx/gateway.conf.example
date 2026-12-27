@@ -12,16 +12,28 @@ OSPF=""                            # OSPF area on the uplink, e.g. "0.0.0.0": le
                                    # More (network type, timers, key, which devices count as a way out): see the top of /usr/sbin/fx-ospf
 NOLEAK="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"   # addresses that must never go out by cellular (inside ranges); empty = no such rule
 MSS=1360                           # cap on TCP segment size over cellular; empty = no cap
-NAMES=""                           # names your inside DNS answers, e.g. "/example.lan/10.0.0.53"
+NAMES=""                           # names your inside DNS answers, e.g. "/example.lan/192.168.1.53"
 REBIND=""                          # your own domains whose names resolve to inside addresses, e.g. "example.lan home.example.com"
 ZONE="UTC0"; ZONENAME="UTC"        # time zone, e.g. ZONE="CST6CDT,M3.2.0,M11.1.0"; ZONENAME="America/Chicago"
 HOLD=300                           # seconds before "apply" undoes itself unless "fx-gateway confirm" is run
 
-# Optional: layer-2 tunnels (VXLAN) to the core, each ending in a bridge a Wi-Fi network can join.
-TUNNELS=""                         # "number:name ..." e.g. "10:iot 20:core" makes br-iot on VXLAN 10 and br-core on 20
+# Optional: layer-2 tunnels (VXLAN) to the core. Each becomes ordinary OpenWrt settings (package "vxlan"): the
+# interface vx<number>, a bridge br-<name> with it as its port, and the network <name> on that bridge, which a
+# Wi-Fi network joins like any other network. <name> must be free as a network name ("core" is the uplink's).
+TUNNELS=""                         # "number:name ..." e.g. "10:things 20:home": networks "things" and "home"
 VTEP=""                            # the core's tunnel address
-# Optional: Wi-Fi networks on those bridges, one per line: bridge name|radio (2g or 5g, or a radio's name in /etc/config/wireless)|network name
-# The key of each is the single line in /etc/fx/wifi-keys/<bridge name> (root only).
+# Optional: Wi-Fi networks, one per line:
+#   network|radio (2g or 5g, or a radio's name in /etc/config/wireless)|network name on air|options
+# "network" is a tunnel's name from TUNNELS, or any network of /etc/config/network.
+# The key of each is the single line in /etc/fx/wifi-keys/<network> (root only).
+# The fourth field is optional: further options of that network, as OpenWrt names them in /etc/config/wireless,
+# separated by spaces. name=value sets one, name+=value adds an entry to a list, name= takes one away. Without
+# it a network is WPA2 with OpenWrt's defaults. Examples:
+#   things|2g|My Things|multicast_to_unicast=1    frames for everyone go to each client on its own (some small
+#                                                 2.4 GHz devices miss DHCP offers otherwise; costs airtime)
+#   home|5g|My Net|encryption=sae-mixed ieee80211w=1 ieee80211r=1 ieee80211k=1 bss_transition=1
+#   guest|2g|Guests|isolate=1 maxassoc=20 hostapd_bss_options+=ap_max_inactivity=600
+# "fx-wifi-open check" says what the Wi-Fi script makes of the result.
 WIFI=""
 # A full-size frame inside a tunnel is 50 bytes longer than the uplink's frame size, and a switch at the far end
 # does not join the two pieces it would be sent in. TUNFRAME lets tunnel packets of up to that many bytes leave

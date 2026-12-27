@@ -14,7 +14,7 @@ It is not a complete image. See "What these files expect" below and `docs/instal
 | Modem start | `usr/sbin/fx-modem-helpers`, `fx-ipa-up`, `fx-modem-up`, `fx-modem`, `fx-data`, `fx-users`, `fx-stock` |
 | Cellular data | `usr/sbin/fx-datapath`, `fx-qmi`, `fx-at`, `fx-cell`, `fx-cellwatch`, `fx-cellcheck`, `fx-control`, `fx-clat`, `fx-simtest`, `lib/netifd/proto/qrtr.sh`, `etc/hotplug.d/iface/45-fx-clat`, the `10-fx-clat.nft` snippets. `fx-wwan-up` is the first, superseded attempt |
 | Wi-Fi | `usr/sbin/fx-wifi-open` (open driver), `fx-hostapd`, `lib/netifd/wireless/fxopen.sh` and `mac80211.sh`, `sbin/wifi.fx`; for Qualcomm's stack `fx-wifi-up`, `fx-wifi-bridge`, the `30-fx-wifi` hotplug hooks |
-| Gateway role | `usr/sbin/fx-gateway`, `fx-gateway-auto`, `fx-tunnels`, `fx-ospf`, `fx-trial`, `etc/fx/gateway.conf.example` |
+| Gateway role | `usr/sbin/fx-gateway`, `fx-gateway-auto`, `fx-ospf`, `fx-trial`, `etc/fx/gateway.conf.example` |
 | Lights, screen, battery | `usr/sbin/fx-led`, `fx-ledd`, `fx-lcdd`, `fx-battery` |
 | GNSS and time | `usr/sbin/fx-gps`, `lib/fx/time.sh` (GPS among the NTP candidates, through chronyd; NMEA for other programs on a local port) |
 | Signal history | `usr/sbin/fx-signal` with `etc/init.d/fx-signal` (a reading a minute in memory, an hour's summary a line on flash), `www/luci-static/resources/view/fx/sighist.js` |
@@ -51,7 +51,6 @@ These files differ from what runs on the owner's unit:
 | `etc/uci-defaults/90-fx4200` | The two fixed LAN MAC addresses are placeholders (`<LAN2-MAC>`, `<LAN3-MAC>`): the script will not work until you put addresses in. The LAN address is OpenWrt's default 192.168.1.1 |
 | `usr/sbin/fx-wifi-open` | The fallback MAC address is the placeholder `02:00:00:00:00:01` |
 | `usr/sbin/fx-trial` | A domain in the name test list is `example.com` |
-| `usr/sbin/fx-tunnels` | Example addresses in comments are documentation addresses |
 | `usr/sbin/fx-ledd`, `usr/sbin/fx-wifi-up` | Two comments reworded |
 
 ## What these files expect to find on the system

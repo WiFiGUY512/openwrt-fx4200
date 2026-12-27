@@ -89,7 +89,42 @@ mac_of() {	# radio index, network index
 	echo "02:$(echo $b | cut -d: -f2-5):$1$2"
 }
 
-bridge_of() { n=$(get $1 network); n=${n:-lan}; [ "$n" = lan ] && echo br-lan || echo br-$n; }
+# Where a network's Wi-Fi interface goes, as OpenWrt decides it: the "network" option names a network of
+# /etc/config/network, and what that network is decides the rest.
+#   its device is a bridge                         -> that bridge
+#   its device is BRIDGE.N and BRIDGE has VLANs    -> that bridge, port in VLAN N (netifd sets the VLAN)
+#   it has no bridge (no device, or a plain one)   -> no bridge: a routed Wi-Fi network; with no device set,
+#                                                     netifd makes the Wi-Fi interface that network's device
+#   no such network, or no "network" option        -> attached to nothing
+# netifd does the attaching. This script only has to know the bridge for hostapd's "bridge" line.
+# netbridge prints "BRIDGE [VLAN]"; nothing printed = no bridge.
+NET="uci${FX_CONF:+ -c $FX_CONF}"
+isbridge() {	# device name
+	[ -n "$1" ] || return 1
+	for q_x in $($NET -q show network | sed -n "s/^network\.\([^.]*\)\.name='$1'$/\1/p"); do [ "$($NET -q get network.$q_x.type)" = bridge ] && return 0; done
+	return 1
+}
+hasvlans() {	# bridge name
+	for q_x in $($NET -q show network | sed -n "s/^network\.\([^.]*\)=bridge-vlan$/\1/p"); do [ "$($NET -q get network.$q_x.device)" = "$1" ] && return 0; done
+	return 1
+}
+netbridge() {	# network name
+	[ -n "$1" ] && [ "$($NET -q get network.$1)" = interface ] || return 0
+	[ "$($NET -q get network.$1.type)" = bridge ] && { echo "br-$1"; return; }	# the form before OpenWrt 21.02
+	q_d=$($NET -q get network.$1.device); q_d=${q_d:-$($NET -q get network.$1.ifname)}
+	isbridge "$q_d" && { echo "$q_d"; return; }
+	case "$q_d" in *.*) isbridge "${q_d%.*}" && hasvlans "${q_d%.*}" && echo "${q_d%.*} ${q_d##*.}";; esac
+	return 0
+}
+# The network of a Wi-Fi section: the first one named (OpenWrt takes several; this script takes one, "check" says so)
+net_of() { get $1 network | cut -d' ' -f1; }
+# What netifd itself says when it runs a radio (the handler notes it per interface in <radio>.bridges) goes
+# before this script's own reading of the settings.
+bridge_of() {	# wifi-iface section, interface name
+	q_b=; [ -n "$2" ] && q_b=$(cat $R/*.bridges 2>/dev/null | sed -n "s/^$2 //p" | head -1)
+	[ -n "$q_b" ] && { echo $q_b; return; }
+	set -- $(netbridge "$(net_of $1)"); echo $1
+}
 
 # Centre channel of the 80 / 160 MHz block a 5 GHz channel sits in
 centre() {	# channel, width
@@ -214,6 +249,7 @@ enc_of() {	# network section
 refusal() {	# network section
 	q_m=$(get $1 mode); [ -z "$q_m" ] || [ "$q_m" = ap ] || { echo "mode '$q_m': only access points (ap) are made here"; return; }
 	q_e=$(enc_of $1) || { echo "encryption '$(get $1 encryption)': this script makes $(echo $ENC_KNOWN | sed 's/ /, /g') only"; return; }
+	q_n=$(printf %s "$(get $1 ssid)" | wc -c); [ $q_n -ge 1 ] && [ $q_n -le 32 ] || { echo "ssid: a network name of 1 to 32 bytes is needed (this one has $q_n)"; return; }
 	q_k=$(get $1 key); q_n=${#q_k}
 	case $q_e in
 	none) ;;
@@ -236,6 +272,14 @@ notes_iface() {	# network section
 		case " $CIPHER_KNOWN " in *" $q_o "*) ;; *) echo "ignored: $1.encryption: the cipher '$q_o' is not set; CCMP (AES) is the one used";; esac
 	done;; esac
 	[ "$(get $1 ieee80211r)" = 1 ] && [ "$(enc_of $1)" = none ] && echo "ignored: $1.ieee80211r: fast roaming needs a network with a password"
+	q_n=$(get $1 network)
+	case "$q_n" in *" "*) echo "ignored: $1.network: only the first network named ('$(net_of $1)') is used";; esac
+	q_n=$(net_of $1)
+	[ -n "$q_n" ] && [ "$($NET -q get network.$q_n)" != interface ] && echo "ignored: $1.network: there is no network '$q_n' in /etc/config/network: the Wi-Fi network is attached to nothing"
+	if [ -n "$q_n" ] && [ "$($NET -q get network.$q_n)" = interface ] && [ -z "$(netbridge $q_n)" ]; then
+		q_d=$($NET -q get network.$q_n.device); q_d=${q_d:-$($NET -q get network.$q_n.ifname)}
+		[ -n "$q_d" ] && echo "ignored: $1.network: the network '$q_n' is on '$q_d', which is no bridge: the Wi-Fi network is attached to nothing (a bridge device with '$q_d' as its port would join them)"
+	fi
 	case "$(get $1 macfilter)" in ''|disable|none|allow|deny) ;; *) echo "ignored: $1.macfilter: '$(get $1 macfilter)' is not one of allow, deny, disable";; esac
 }
 notes() {	# radio section: it and its networks
@@ -294,9 +338,9 @@ acl_lines() {	# network section, interface name
 }
 # OpenWrt's per-network "multicast_to_unicast" is two things on its present scripts, and both here: hostapd's own
 # setting (the table above: frames to a group or to everyone go to each client on its own, at its own rate) and a
-# switch of the interface's bridge port (the same for groups the bridge has learned). netifd sets the switch on the
-# bridges it makes; the bridges of the tunnels are not netifd's, so it is set here, after the interface is in its
-# bridge. Not set = the switch is left as it is.
+# switch of the interface's bridge port (the same for groups the bridge has learned). netifd sets the switch
+# itself when it runs the radios; it is also set here for the times this script runs without netifd, after the
+# interface is in its bridge. Not set = the switch is left as it is.
 ports() {	# radio section
 	[ -f $R/$1.ports ] && while read p_i p_v; do
 		[ -n "$p_v" ] && [ -w ${FX_SYS:-/sys}/class/net/$p_i/brport/multicast_to_unicast ] && echo $p_v > ${FX_SYS:-/sys}/class/net/$p_i/brport/multicast_to_unicast
@@ -382,7 +426,7 @@ radio_conf() {	# device section -> $R/<dev>.conf ; prints the first interface na
 		{
 			echo "bssid=$(mac_of $r $n)"
 			echo "ssid=$(get $s ssid)"
-			echo "bridge=$(bridge_of $s)"
+			br=$(bridge_of $s $name); [ -n "$br" ] && echo "bridge=$br"
 			[ "$(get $s hidden)" = 1 ] && echo "ignore_broadcast_ssid=1"
 			[ "$(get $s isolate)" = 1 ] && echo "ap_isolate=1"
 			e=$(enc_of $s); k=$(get $s key)
@@ -480,6 +524,7 @@ up() {
 	load || return 1
 	mkdir -p $R; chmod 700 $R
 	down; stray
+	rm -f $R/*.bridges	# netifd's own answers, noted by its handler: not asked for on this path
 	for d in $(sections wifi-device); do radio_up $d; done
 	sleep 2
 	/usr/sbin/fx-wifi-bridge
@@ -561,6 +606,7 @@ unload)	# netifd restarts a radio whose hostapd went away: tell up1 the driver i
 conf) mkdir -p $R; chmod 700 $R; for d in $(sections wifi-device); do notes $d >&2; radio_conf $d; done;;
 check) check; exit $?;;
 ports) for d in ${2:-$(sections wifi-device)}; do ports $d; done;;
+net) netbridge "$2";;	# a network's bridge as this script reads the settings: "BRIDGE [VLAN]", nothing = none
 auto)	[ -e /etc/fx/wifi-open-off ] && exit 0; defconf
 	# Normally netifd runs the radios (wifi, LuCI and "ubus call network.wireless" then work as on any OpenWrt):
 	# make the settings its kind, ask it, and only start them here if it has not within 90 s.

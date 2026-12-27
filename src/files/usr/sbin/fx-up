@@ -15,7 +15,6 @@ sleep 3
 mkdir -p /var/run/data/ipa /dev/socket/data/ipa /tmp/data_ipa /data/misc/ipa /data/data_ipa
 start-stop-daemon -S -b -x /usr/sbin/fx-stock -- /usr/bin/ipacm >/dev/null 2>&1 </dev/null
 sleep 2
-[ -e /etc/fx/gateway-on ] && /usr/sbin/fx-tunnels up      # before Wi-Fi, so its networks find their bridges
 /usr/sbin/fx-wifi-up
 echo fx-up done
 # The data path must be known to the modem and the packet engine before any session (says why if it cannot).

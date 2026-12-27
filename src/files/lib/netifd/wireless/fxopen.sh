@@ -34,16 +34,30 @@ drv_fxopen_init_iface_config() {
 
 # Interface names are fx-wifi-open's rule: the name given, else ath<radio> for the first network and
 # ath<radio><n> for the others, in the order of the settings file.
-fxopen_vif() {
-	local name="$1" ifname
+fxopen_name() {
 	json_select config; json_get_var ifname ifname; json_select ..
 	[ -n "$ifname" ] || { [ $FX_N = 0 ] && ifname=ath$FX_R || ifname=ath$FX_R$FX_N; }
 	FX_N=$((FX_N + 1))
+}
+fxopen_vif() {
+	local name="$1" ifname
+	fxopen_name
 	[ -d /sys/class/net/$ifname ] && wireless_add_vif "$name" "$ifname"
+}
+# Before the radio starts: the bridge netifd itself has for each network (it knows its own networks best: a
+# bridge, or the bridge under a bridge VLAN), noted for fx-wifi-open, which writes hostapd's "bridge" line.
+# Nothing noted = netifd has no bridge for it (a routed network, or a bridge made outside netifd).
+fxopen_bridge() {
+	local ifname
+	fxopen_name
+	[ -n "$network_bridge" ] && echo "$ifname $network_bridge" >> /var/run/fx-wifi/$FX_DEV.bridges
 }
 
 drv_fxopen_setup() {
 	local dev="$1" out pid
+	FX_DEV=$dev; FX_R=$(echo "$dev" | tr -dc 0-9); FX_R=${FX_R:-0}; FX_N=0
+	mkdir -p /var/run/fx-wifi; chmod 700 /var/run/fx-wifi; : > /var/run/fx-wifi/$dev.bridges
+	for_each_interface "ap" fxopen_bridge
 	out=$(/usr/sbin/fx-wifi-open up1 "$dev" 2>&1 </dev/null); rc=$?
 	case $rc in
 	0) ;;
@@ -53,7 +67,7 @@ drv_fxopen_setup() {
 	pid=$(cat /var/run/fx-wifi/$dev.pid 2>/dev/null)
 	# the program netifd watches is the one that really runs (fx-wifi-open picks among several hostapd builds)
 	[ -n "$pid" ] && wireless_add_process "$pid" "$(readlink /proc/$pid/exe)" 1
-	FX_R=$(echo "$dev" | tr -dc 0-9); FX_R=${FX_R:-0}; FX_N=0
+	FX_N=0
 	for_each_interface "ap" fxopen_vif
 	wireless_set_up
 }

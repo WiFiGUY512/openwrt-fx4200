@@ -68,21 +68,34 @@ Optional; on when `OSPF` names an area.
 - Settings with defaults: interface, network type (point-to-point or broadcast), router id, hello and dead
   timers, cost, a plain-text key, which devices count as a way out.
 
-## VXLAN tunnels and Wi-Fi networks on them (`fx-tunnels`)
+## VXLAN tunnels and Wi-Fi networks on them
 
-Optional. `TUNNELS="10:iot 20:core"` with `VTEP` set to the core's tunnel address makes a bridge per tunnel
-(`br-iot`, `br-core`), and `WIFI` lines put Wi-Fi networks on those bridges. The key of each network is a
-single line in a root-only file, never in the configuration file.
-Each such network gets `multicast_to_unicast '1'` (frames for a group or for everyone go to each client on
-its own; see `wifi.md`): on a household's access points that setting stopped small devices on 2.4 GHz from
-missing DHCP offers. In the tool since 2026-12-26 and tried in a virtual router; the unit in service got
-the option by hand that night and still has the tool from before.
+Optional. `TUNNELS="10:things 20:home"` with `VTEP` set to the core's tunnel address makes, for each entry,
+three ordinary sections of `/etc/config/network`: the interface `vx10` (`proto 'vxlan'`, OpenWrt's package
+`vxlan`), a bridge device `br-things` with it as its port, and the network `things` on that bridge. netifd
+makes and removes them with the rest of the network settings; LuCI shows them. A name must be free as a
+network name (`core` is the uplink's): `show` and `preview` say which entries are left out and why.
 
-Notes from making it work on the vendor kernel:
+Until 2026-12-27 a script of this port (`fx-tunnels`) made the tunnels with `ip link`, outside netifd. It
+is gone. State: the new form is in `src/files/` and proven in a virtual router (`networks.md`); the unit in
+service still has the old one.
+
+`WIFI` lines put Wi-Fi networks on those networks, or on any other network of the settings. The key of each
+is a single line in a root-only file, never in the configuration file.
+A `WIFI` line is `network|radio|network name on air|options`. The fourth field is optional and takes any
+options of the `wifi-iface`, as `name=value` separated by spaces (`name=` removes one, `name+=value` adds to
+a list): `things|2g|Things|multicast_to_unicast=1 isolate=1`. Nothing is added to a line without it.
+One option is worth knowing: `multicast_to_unicast=1` (frames for a group or for everyone go to each
+client on its own; see `wifi.md` and `networks.md`). Where the DHCP server of a bridged network answers by
+broadcast, it helps clients on 2.4 GHz: on a household's access points it stopped small devices from
+missing DHCP offers. It is a choice per network and is set only where a line asks for it.
+For one day the tool wrote that option onto every tunnel network without being asked, which suited one
+household and was no default for everyone; the unit in service still has that version.
+
+Notes:
 
 - The vendor kernel has no VXLAN support. `vxlan.ko` was built out of tree from the same source; all its
-  symbols exist in the kernel.
-- The tunnels are made with `ip link` directly, not with netifd's `vxlan` protocol.
+  symbols exist in the kernel. It is in the image where OpenWrt's `kmod-vxlan` would put its own.
 - **Frame size.** A full frame inside a tunnel is 50 bytes longer than the uplink's. The far end did not
   reassemble the two pieces. `TUNFRAME=1600` lets tunnel packets leave whole through a route setting, and the
   far end's port must accept such frames. Do **not** raise the uplink port's own MTU on this hardware (see

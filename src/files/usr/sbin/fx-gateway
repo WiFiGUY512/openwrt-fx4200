@@ -5,9 +5,11 @@
 # Makes this router a network's internet gateway: one wired link to the core, cellular as the way out, the
 # inside networks routed back over the link; optionally layer-2 tunnels to the core with Wi-Fi networks on them.
 # The site's values are in /etc/fx/gateway.conf (see gateway.conf.example); this script holds none.
+# Everything it sets is an ordinary OpenWrt setting (network, firewall, dhcp, system, wireless) that could be made
+# by hand or in LuCI, and netifd, fw4 and dnsmasq do the work. It is a convenience for one role, nothing more.
 #   show     what "apply" would set; changes nothing
 #   preview  the very settings "apply" would write, made in a copy (/tmp/fx-gateway-preview) and printed: the
-#            uplink, the routes back, the firewall zones, the tunnels' route, the Wi-Fi networks (keys hidden)
+#            uplink, the routes back, the firewall zones, the tunnels, the Wi-Fi networks (keys hidden)
 #   apply    set it (refused while another device on the uplink has ADDR). Goes back by itself after HOLD seconds unless "confirm" is run: a mistake cannot lock you out.
 #   confirm  keep what "apply" set
 #   revert   back to the settings from before "apply"
@@ -17,6 +19,26 @@ C=/etc/fx/gateway.conf; B=/etc/fx/gateway-before
 HOLD=300; NOLEAK="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"; . $C
 for v in UPLINK ADDR MASK PEER; do eval "[ -n \"\$$v\" ]" || { echo "$C: $v is not set"; exit 1; }; done
 wifi_lines() { echo "$WIFI" | grep '|'; }
+# A tunnel "NUMBER:NAME" is three ordinary sections of /etc/config/network: the interface vxNUMBER (proto vxlan,
+# OpenWrt's "vxlan" package), a bridge device br-NAME with it as its port, and the network NAME on that bridge
+# (proto none: bridged to the far end, not routed here). A Wi-Fi network joins by "option network NAME".
+# NAME is a network name like any other, so it must be free: tun_bad prints why one cannot be used.
+tun_bad() {	# number, name
+	case "$1" in ""|*[!0-9]*) echo "'$1' is not a VXLAN number"; return;; esac
+	[ "$1" -ge 1 ] && [ "$1" -le 16777215 ] || { echo "VXLAN number $1 is not 1 to 16777215"; return; }
+	case "$2" in ""|*[!a-z0-9_]*) echo "'$2' is not a network name (a-z, 0-9, _)"; return;; esac
+	[ ${#2} -le 12 ] || { echo "'$2' is longer than 12 characters (its bridge is br-$2)"; return; }
+	[ "$2" = core ] && { echo "'core' is this tool's name for the uplink network: choose another"; return; }
+	# taken, unless it is this very tunnel's from an earlier run (its bridge section fxbNUMBER says so)
+	[ "$(uci -q get network.$2)" = interface ] && [ "$(uci -q get network.fxb$1.name)" != "br-$2" ] && echo "there is a network '$2' already, not this tunnel's"
+}
+tunnels() {	# prints "NUMBER NAME" for each usable tunnel; says on stderr which are left out
+	[ -n "$VTEP" ] || { [ -z "$TUNNELS" ] || echo "TUNNELS without VTEP: no tunnel is made" >&2; return; }
+	for t in $TUNNELS; do
+		b=$(tun_bad "${t%%:*}" "${t#*:}"); [ -n "$b" ] && { echo "tunnel $t left out: $b" >&2; continue; }
+		echo "${t%%:*} ${t#*:}"
+	done
+}
 # Cellular: the interfaces of that kind in the settings, and the devices their traffic leaves by (the modem's
 # data devices, and clat0 when IPv4 is carried over an IPv6-only connection). Tables, so another kind is one word.
 CELLPROTOS="qrtr"; CELLDEVS="rmnet_data* clat0"
@@ -33,9 +55,9 @@ plan() {
 	[ -n "$OSPF" ] && echo "OSPF: neighbour of the core on $UPLINK, area $OSPF; learns the core's routes, announces a default route only while this router has a way out (fx-ospf status)"
 	[ -n "$NOLEAK" ] && echo "never out by cellular (answered 'prohibited'): $NOLEAK"
 	[ -n "$MSS" ] && echo "TCP segment size capped at $MSS on the cellular link"
-	for t in $TUNNELS; do echo "tunnel VXLAN ${t%%:*} to $VTEP on bridge br-${t#*:}"; done
+	tunnels | while read v n; do echo "tunnel VXLAN $v to $VTEP: network '$n' on bridge br-$n"; done
 	[ -n "$TUNNELS" ] && [ -n "$TUNFRAME" ] && echo "tunnel packets up to $TUNFRAME bytes leave $UPLINK whole (a route setting; the port keeps its own frame size)"
-	wifi_lines | while IFS='|' read n r s; do echo "Wi-Fi \"$s\" on $r$([ -n "$(radio_sec "$r")" ] || echo ' (NO SUCH RADIO: would be skipped)'), on br-$n$([ -s /etc/fx/wifi-keys/$n ] || echo '  (NO KEY in /etc/fx/wifi-keys/'$n': would be skipped)')"; done
+	wifi_lines | while IFS='|' read n r s o; do echo "Wi-Fi \"$s\" on $r${o:+ with $o}$([ -n "$(radio_sec "$r")" ] || echo ' (NO SUCH RADIO: would be skipped)'), on network '$n'$([ -s /etc/fx/wifi-keys/$n ] || echo '  (NO KEY in /etc/fx/wifi-keys/'$n': would be skipped)')"; done
 	echo "names: ${NAMES:-none}; inside-address answers allowed for: ${REBIND:-none}; time zone $ZONENAME; time served to the inside"
 }
 in_use() {      # does some other device on the uplink answer for this address? (asks for it by ARP, changes nothing)
@@ -77,6 +99,27 @@ radio_sec() {
 	case "$1" in wifi0|radio0) b=2g;; wifi1|radio1) b=5g;; *) b=$1;; esac
 	for x in $(radios); do [ "$(uci -q get wireless.$x.band)" = "$b" ] && { echo $x; return; }; done
 }
+# A WIFI line's fourth field: further options of that network, named as OpenWrt names them in
+# /etc/config/wireless and separated by spaces. "name=value" sets one, "name+=value" adds an entry to a list
+# (the list starts empty at its first entry), "name=" takes the option away. They are set after the tool's own,
+# so "encryption=sae-mixed" replaces the WPA2 this tool sets. The line's own fields stay the line's.
+WIFI_OWN="device network ifname mode ssid key"
+wifi_opts() {	# section, the field
+	local a n v seen=" "
+	set -f
+	for a in $2; do
+		case "$a" in *=*) ;; *) echo "WIFI option '$a' is not name=value: left out" >&2; continue;; esac
+		n=${a%%=*}; v=${a#*=}; l=0; case "$n" in *+) n=${n%+}; l=1;; esac
+		case "$n" in ""|*[!a-z0-9_]*) echo "WIFI option '$a': no such option name: left out" >&2; continue;; esac
+		case " $WIFI_OWN " in *" $n "*) echo "WIFI option '$n' is the line's own field: left out" >&2; continue;; esac
+		if [ $l = 1 ]; then
+			case "$seen" in *" $n "*) ;; *) uci -q delete wireless.$1.$n; seen="$seen$n ";; esac
+			uci add_list wireless.$1.$n="$v"
+		elif [ -n "$v" ]; then uci set wireless.$1.$n="$v"
+		else uci -q delete wireless.$1.$n; fi
+	done
+	set +f
+}
 set_wifi() {
 	# Give the router's own networks their interface names, then add one network per WIFI line (ath01, ath02 .. per radio).
 	for r in $(radios); do
@@ -84,16 +127,17 @@ set_wifi() {
 		[ -n "$s" ] && uci set wireless.$s.ifname=ath$(radio_idx $r)
 	done
 	i=0
-	wifi_lines | while IFS='|' read n r s; do
+	wifi_lines | while IFS='|' read n r s o; do
 		i=$((i+1)); [ -s /etc/fx/wifi-keys/$n ] || continue
 		r=$(radio_sec "$r"); [ -n "$r" ] || continue
-		k=$(uci show wireless | grep -c "\.device='$r'")           # how many networks this radio has already
+		# how many networks this radio has before this one: its own, and the earlier WIFI lines'. Sections of this
+		# and later lines that are there already (settings made before, looked at again) do not count, so a
+		# network keeps its interface name
+		k=$(uci show wireless | sed -n "s/^wireless\.\([^.]*\)\.device='$r'$/\1/p" | awk -v i=$i '{ if ($0 ~ /^fxw[0-9]+$/ && substr($0, 4) + 0 >= i) next; n++ } END { print n + 0 }')
 		x=fxw$i; uci set wireless.$x=wifi-iface; uci set wireless.$x.device=$r; uci set wireless.$x.mode=ap
 		uci set wireless.$x.ssid="$s"; uci set wireless.$x.network=$n; uci set wireless.$x.encryption=psk2+ccmp
 		uci set wireless.$x.key="$(head -1 /etc/fx/wifi-keys/$n)"; uci set wireless.$x.ifname=ath$(radio_idx $r)$k; uci set wireless.$x.disabled=0
-		# frames for a group or for everyone go to each client on its own: without it small devices on 2.4 GHz
-		# were seen to miss DHCP offers (fx-wifi-open: hostapd's setting and the bridge port's switch)
-		uci set wireless.$x.multicast_to_unicast=1
+		wifi_opts $x "$o"
 	done
 	uci commit wireless
 }
@@ -106,7 +150,18 @@ set_all() {
 	# lost where the far end does not join pieces (a switch does not). The port's own size cannot be raised on this
 	# hardware (see gateway.conf.example), but it sends and takes longer frames as it is: a route to the tunnels'
 	# far end that allows TUNFRAME bytes is all it needs. netifd keeps the route across link losses.
-	if [ -n "$TUNNELS" ] && [ -n "$VTEP" ] && [ -n "$TUNFRAME" ]; then
+	# The tunnels themselves, as OpenWrt's own settings. Sent from ADDR to VTEP, to that one far end only (no
+	# learning of others), and 1500 bytes inside so that clients keep a normal frame size. No "tunlink": bound to
+	# a port, a tunnel may not carry more than the port's size less 50.
+	tunnels | while read v n; do
+		uci set network.vx$v=interface; uci set network.vx$v.proto=vxlan; uci set network.vx$v.peeraddr=$VTEP
+		uci set network.vx$v.ipaddr=$ADDR; uci set network.vx$v.vid=$v; uci set network.vx$v.port=4789
+		uci set network.vx$v.learning=0; uci set network.vx$v.mtu=1500
+		uci set network.fxb$v=device; uci set network.fxb$v.name=br-$n; uci set network.fxb$v.type=bridge
+		uci -q delete network.fxb$v.ports; uci add_list network.fxb$v.ports=vx$v
+		uci set network.$n=interface; uci set network.$n.device=br-$n; uci set network.$n.proto=none
+	done
+	if [ -n "$(tunnels 2>/dev/null)" ] && [ -n "$TUNFRAME" ]; then
 		uci set network.fxrv=route; uci set network.fxrv.interface=core; uci set network.fxrv.target=$VTEP/32; uci set network.fxrv.mtu=$TUNFRAME
 		case " $(ipcalc.sh $ADDR $MASK | sed -n 's/^NETWORK=//p') " in " $(ipcalc.sh $VTEP $MASK | sed -n 's/^NETWORK=//p') ") ;; *) uci set network.fxrv.gateway=$PEER;; esac
 	fi
@@ -130,13 +185,11 @@ set_all() {
 	uci set firewall.@defaults[0].drop_invalid=1                   # packets that belong to no known connection: dropped, not routed
 	uci commit; [ -n "$PRE" ] || { mss_file; noleak_file; }
 	[ -n "$(wifi_lines)" ] && set_wifi
-	[ -n "$PRE" ] || touch /etc/fx/gateway-on                      # fx-up brings the tunnels up at every start
+	[ -n "$PRE" ] || touch /etc/fx/gateway-on                      # the mark that the settings are applied (OSPF follows it)
 }
 reload_all() {
-	# the tunnels' bridges first: the network reload restarts the radios whose networks changed, and those must find them
-	[ -e /etc/fx/gateway-on ] && /usr/sbin/fx-tunnels up
+	# netifd makes and removes the tunnels and their bridges with the rest of the network settings
 	/etc/init.d/system reload; /etc/init.d/network reload; sleep 4; /etc/init.d/firewall restart; /etc/init.d/dnsmasq restart; /etc/init.d/sysntpd restart
-	if [ -e /etc/fx/gateway-on ]; then /usr/sbin/fx-tunnels up; else /usr/sbin/fx-tunnels down; fi
 	# OSPF to the core: on only while the gateway settings are applied and gateway.conf asks for it
 	if [ -e /etc/fx/gateway-on ] && [ -n "$OSPF" ]; then /etc/init.d/fx-ospf enable; /etc/init.d/fx-ospf restart
 	else /etc/init.d/fx-ospf stop; /etc/init.d/fx-ospf disable; fi
@@ -154,14 +207,17 @@ preview)
 	set_all
 	echo "== the uplink, the routes back, what is left of the wired way out"
 	uci show network | grep -E "^network\.(core|fxr[0-9v]*|wan|wan6)[.=]"
+	echo "== tunnels"; tunnels 2>/dev/null | while read v n; do uci show network.vx$v; uci show network.fxb$v; uci show network.$n; done
 	echo "== cellular"; uci show network | grep -E "^network\.(wwan|clat)[.=]"
 	echo "== firewall zones and what may pass between them"
 	uci show firewall | grep -E "=zone|=forwarding|\.name=|\.network=|\.src=|\.dest=|masq|mtu_fix|\.(input|output|forward)=|drop_invalid" | grep -v "@rule"
 	echo "== names and time"; uci show dhcp | grep -E "core|address=|rebind_domain|localservice"; uci show system | grep -E "zonename|enable_server"
-	echo "== Wi-Fi networks"; uci show wireless | grep -E "\.(device|ssid|network|ifname|encryption|disabled|multicast_to_unicast)=" | grep -v "=wifi-device"
+	echo "== Wi-Fi networks (every option but the keys)"
+	for w in $(uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do uci show wireless.$w | grep -vE "\.(key|sae_password)="; done
 	echo "== not shown here: the segment-size cap ($MSS) and the inside-address stop, see 'show'";;
 apply)
 	[ -d $B ] && { echo "already applied (run 'fx-gateway revert' first)"; exit 1; }
+	[ -z "$(tunnels 2>/dev/null)" ] || [ -f /lib/netifd/proto/vxlan.sh ] || { echo "the tunnels need OpenWrt's package 'vxlan' (opkg install vxlan), and netifd restarted after it"; exit 1; }
 	# Refuse to take an address another device on the uplink already answers for ("apply force" skips this).
 	if [ "$2" != force ] && in_use $ADDR; then
 		echo "$ADDR is already in use on $UPLINK: unplug the device that has it first (or 'fx-gateway apply force')"; exit 1
@@ -188,6 +244,9 @@ status|"")
 	nft list chain inet fw4 fx_mss 2>/dev/null | grep -c maxseg | sed 's/$/ segment-size rules loaded/'
 	nft list chain inet fw4 fx_noleak 2>/dev/null | sed -n 's/.*oifname \("[^"]*"\).*packets \([0-9]*\).*/inside-address packets stopped at \1: \2/p'
 	[ -n "$OSPF" ] && /usr/sbin/fx-ospf status
-	[ -n "$TUNNELS" ] && /usr/sbin/fx-tunnels status;;
+	tunnels 2>/dev/null | while read v n; do
+		if [ -d /sys/class/net/vx$v ]; then echo "tunnel $v (network $n): sent $(cat /sys/class/net/vx$v/statistics/tx_packets) received $(cat /sys/class/net/vx$v/statistics/rx_packets); with $(ls /sys/class/net/br-$n/brif 2>/dev/null | grep -vx "vx$v" | tr '\n' ' ')"
+		else echo "tunnel $v (network $n): not up$([ -f /lib/netifd/proto/vxlan.sh ] || echo ' (OpenWrt package "vxlan" is not installed)')"; fi
+	done;;
 *) echo "usage: fx-gateway show|apply|confirm|revert|status"; exit 1;;
 esac

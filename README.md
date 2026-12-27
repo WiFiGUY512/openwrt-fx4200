@@ -64,6 +64,7 @@ Why it is interesting for OpenWrt:
 | Battery | Partly | Read-only state from the microcontroller; no current figure, run time unmeasured |
 | Slot tool (free) | Partly | `qcom-abslot try b` proven on hardware; `confirm`, `bad`, `try a` untested |
 | Whole-house gateway role | Works | In service since 2026-12-25; see `docs/gateway-role.md` |
+| Wi-Fi on a VLAN, on a VXLAN tunnel, or routed straight out the cellular | In the source, proven in a virtual router (2026-12-27), not on a unit yet | Plain OpenWrt settings, placed by netifd; tunnels by OpenWrt's own `vxlan` package. See `docs/networks.md` |
 | In-place sysupgrade | Not yet | The script says so in plain words; images are written from the other slot |
 | OpenWrt 24.10 userland | Built, never booted | |
 | Native kernel (6.18) | Builds, never booted | PCIe PHYs, Ethernet and IPA 6.0 drafted; see `docs/upstream-plan.md` |
@@ -108,6 +109,7 @@ cellular then goes over QRTR: QMI for control, IPA and rmnet for data.
 | `docs/luci-pages.md` | The Cellular, GPS, Messages and Support file pages and the overview's block, how they keep outside text as text, how a page starts a long job, and how they are checked in a real LuCI |
 | `docs/speed-readings.md` | Speed readings per band choice: how a reading is taken, what it costs, the server, why the router was its own limit and the fix |
 | `docs/support-file.md` | The support file: what is in it, what is hidden, how a password works, how it was checked |
+| `docs/networks.md` | Any Wi-Fi network on any network (a VLAN, a tunnel, straight out the cellular), any port as access or trunk: the settings, what was proven, what is missing |
 | `docs/gateway-role.md` | Using the unit as a whole-house gateway |
 | `docs/recovery.md` | Backups to take first, the ways back, and the ways that do not exist |
 | `docs/install.md` | How OpenWrt got onto the unit |

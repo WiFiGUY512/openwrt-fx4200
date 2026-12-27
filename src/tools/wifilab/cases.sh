@@ -4,9 +4,44 @@
 # and must not be in the hostapd files.
 T=/tmp/fxw; X=$T/fx-wifi-open; bad=0
 say() { [ "$1" = ok ] || bad=$((bad+1)); echo "$([ "$1" = ok ] && echo "ok   " || echo "FAIL ") $2"; }
-mk() { C=$T/$1; mkdir -p $C/conf $C/run; cat > $C/conf/wireless; }
+# A case's network settings unless it gives its own ("net CASE"): a LAN on a bridge, as on any OpenWrt, and two
+# VXLAN tunnels with a bridge and a network each (iot, core), as OpenWrt's "vxlan" package has them.
+NETDEF="config device 'brlan'
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0'
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.1.1'
+	option netmask '255.255.255.0'
+config interface 'vx10'
+	option proto 'vxlan'
+	option peeraddr '192.0.2.9'
+	option vid '10'
+config device
+	option name 'br-iot'
+	option type 'bridge'
+	list ports 'vx10'
+config interface 'iot'
+	option device 'br-iot'
+	option proto 'none'
+config interface 'vx20'
+	option proto 'vxlan'
+	option peeraddr '192.0.2.9'
+	option vid '20'
+config device
+	option name 'br-core'
+	option type 'bridge'
+	list ports 'vx20'
+config interface 'core'
+	option device 'br-core'
+	option proto 'none'"
+mk() { C=$T/$1; mkdir -p $C/conf $C/run; cat > $C/conf/wireless; echo "$NETDEF" > $C/conf/network; }
+net() { cat > $T/$1/conf/network; }
 run() {	# case -> $OUT (check's lines), $RC, files in $C/run
-	C=$T/$1; OUT=$(FX_CONF=$C/conf FX_RUN=$C/run $X check 2>&1); RC=$?
+	C=$T/$1
+	OUT=$(FX_CONF=$C/conf FX_RUN=$C/run $X check 2>&1); RC=$?
 	FX_CONF=$C/conf FX_RUN=$C/run $X conf >/dev/null 2>$C/conf.err
 }
 has() { grep -qxF -- "$2" $C/run/$1 && say ok "$3" || say no "$3 (missing in $1: $2)"; }
@@ -217,6 +252,13 @@ config wifi-iface 'off'
 	option ssid 'Off'
 	option encryption 'wpa3'
 	option disabled '1'
+config wifi-iface 'long'
+	option device 'radio1'
+	option ssid 'A network name of thirty-three by'
+	option encryption 'none'
+config wifi-iface 'noname'
+	option device 'radio1'
+	option encryption 'none'
 config wifi-iface 'open'
 	option device 'radio1'
 	option ssid 'Open'
@@ -230,6 +272,9 @@ says "refused: ent: encryption 'wpa2'"
 says "refused: owe: encryption 'owe'"
 says "refused: short: key: a password of 8 to 63 characters is needed (this one has 5)"
 says "refused: client: mode 'sta'"
+says "refused: long: ssid: a network name of 1 to 32 bytes is needed (this one has 33)"
+says "refused: noname: ssid: a network name of 1 to 32 bytes is needed (this one has 0)"
+hasnot radio1.conf "ssid=A network name of thirty-three by" "refuse: the over-long name is not written"
 says "refused: lost: its radio 'radio7' is not in the settings"
 says "ignored: radio0.channel:"
 says "ignored: radio0.cell_density: not an option this script knows"
@@ -319,7 +364,145 @@ has radio0.conf "reassociation_deadline=5000" "rest: the deadline as set"
 has radio0.conf "wpa=3" "rest: the old WPA beside WPA2 where asked"
 [ "$(ls -l $C/run/radio0.conf | cut -c1-10)" = "-rw-------" ] && say ok "rest: the file with the passwords is readable by root only" || say no "rest: file mode $(ls -l $C/run/radio0.conf | cut -c1-10)"
 
-# 6. no settings at all
+# 6. a Wi-Fi network on any kind of network, as OpenWrt places it
+mk nets <<E
+$RADIOS
+config wifi-iface 'w_lan'
+	option device 'radio0'
+	option mode 'ap'
+	option network 'lan'
+	option ssid 'On the LAN bridge'
+	option encryption 'none'
+config wifi-iface 'w_vlan'
+	option device 'radio0'
+	option mode 'ap'
+	option network 'cameras'
+	option ssid 'On VLAN 20 of the LAN bridge'
+	option encryption 'none'
+config wifi-iface 'w_trunk'
+	option device 'radio0'
+	option mode 'ap'
+	option network 'office'
+	option ssid 'On a bridge with a tagged uplink'
+	option encryption 'none'
+config wifi-iface 'w_routed'
+	option device 'radio0'
+	option mode 'ap'
+	option network 'guest'
+	option ssid 'Routed, no bridge'
+	option encryption 'none'
+config wifi-iface 'w_old'
+	option device 'radio0'
+	option mode 'ap'
+	option network 'oldstyle'
+	option ssid 'Bridge in the old form'
+	option encryption 'none'
+config wifi-iface 'w_tun'
+	option device 'radio1'
+	option mode 'ap'
+	option network 'iot'
+	option ssid 'On a tunnel'
+	option encryption 'none'
+config wifi-iface 'w_tun2'
+	option device 'radio1'
+	option mode 'ap'
+	option network 'core'
+	option ssid 'On a second tunnel'
+	option encryption 'none'
+config wifi-iface 'w_plain'
+	option device 'radio1'
+	option mode 'ap'
+	option network 'uplink'
+	option ssid 'On a network with a plain port'
+	option encryption 'none'
+config wifi-iface 'w_none'
+	option device 'radio1'
+	option mode 'ap'
+	option ssid 'No network named'
+	option encryption 'none'
+config wifi-iface 'w_gone'
+	option device 'radio1'
+	option mode 'ap'
+	option network 'nosuch'
+	option ssid 'A network that is not there'
+	option encryption 'none'
+config wifi-iface 'w_two'
+	option device 'radio1'
+	option mode 'ap'
+	option network 'lan guest'
+	option ssid 'Two networks named'
+	option encryption 'none'
+config wifi-iface 'w_made'
+	option device 'radio1'
+	option mode 'ap'
+	option network 'handmade'
+	option ssid 'A bridge made by hand'
+	option encryption 'none'
+E
+net nets <<E
+$NETDEF
+config bridge-vlan
+	option device 'br-lan'
+	option vlan '1'
+	list ports 'eth0'
+config bridge-vlan
+	option device 'br-lan'
+	option vlan '20'
+	list ports 'eth0:t'
+config interface 'cameras'
+	option device 'br-lan.20'
+	option proto 'static'
+	option ipaddr '192.168.120.1'
+	option netmask '255.255.255.0'
+config device
+	option name 'br-office'
+	option type 'bridge'
+	list ports 'eth1.30'
+config interface 'office'
+	option device 'br-office'
+	option proto 'none'
+config interface 'guest'
+	option proto 'static'
+	option ipaddr '192.168.50.1'
+	option netmask '255.255.255.0'
+config interface 'oldstyle'
+	option type 'bridge'
+	option ifname 'eth2'
+	option proto 'none'
+config interface 'uplink'
+	option device 'eth1.40'
+	option proto 'dhcp'
+E
+run nets
+br() { bss $1 $2 | sed -n 's/^bridge=//p' | tr '\n' ' '; }
+t() { [ "$2" = "$3" ] && say ok "nets: $1" || say no "nets: $1 (got '$2', wanted '$3')"; }
+t "the LAN bridge" "$(br radio0.conf ath0)" "br-lan "
+t "a VLAN of a bridge: the bridge itself, netifd puts the port in the VLAN" "$(br radio0.conf ath01)" "br-lan "
+t "a bridge of its own with a tagged port" "$(br radio0.conf ath02)" "br-office "
+t "a routed network: no bridge line" "$(br radio0.conf ath03)" ""
+t "the bridge form of before 21.02" "$(br radio0.conf ath04)" "br-oldstyle "
+t "a network on a VXLAN tunnel's bridge" "$(br radio1.conf ath1)" "br-iot "
+t "a second one" "$(br radio1.conf ath11)" "br-core "
+t "a network on a plain port: no bridge line" "$(br radio1.conf ath12)" ""
+t "no network named: no bridge line" "$(br radio1.conf ath13)" ""
+t "a network that is not there: no bridge line" "$(br radio1.conf ath14)" ""
+t "two networks named: the first" "$(br radio1.conf ath15)" "br-lan "
+t "a bridge that is not in the settings: no bridge line, as on OpenWrt" "$(br radio1.conf ath16)" ""
+says "ignored: w_gone.network: there is no network 'nosuch'"
+says "ignored: w_two.network: only the first network named ('lan') is used"
+[ "$RC" = 1 ] && say ok "nets: check exits 1 (something ignored, nothing refused)" || say no "nets: check exit $RC: $OUT"
+says "ignored: w_made.network: there is no network 'handmade'"
+says "ignored: w_plain.network: the network 'uplink' is on 'eth1.40', which is no bridge"
+[ "$(echo "$OUT" | grep -c .)" = 4 ] && say ok "nets: nothing else is said" || say no "nets: check also says: $(echo "$OUT" | grep -v 'w_gone\|w_two\|w_made\|w_plain' | tr '\n' ';')"
+t "the 'net' command" "$(FX_CONF=$C/conf $X net cameras)/$(FX_CONF=$C/conf $X net lan)/$(FX_CONF=$C/conf $X net guest)/$(FX_CONF=$C/conf $X net core)/$(FX_CONF=$C/conf $X net nosuch)" "br-lan 20/br-lan//br-core/"
+# netifd's own word, as its handler notes it, goes before the script's reading
+echo "ath03 br-fromnetifd" > $C/run/radio0.bridges
+FX_CONF=$C/conf FX_RUN=$C/run $X conf >/dev/null 2>&1
+t "netifd's own answer is taken where it gives one" "$(br radio0.conf ath03)" "br-fromnetifd "
+t "and the others keep theirs" "$(br radio1.conf ath11)" "br-core "
+rm -f $C/run/*.bridges; FX_CONF=$C/conf FX_RUN=$C/run $X conf >/dev/null 2>&1
+
+# 7. no settings at all
 mkdir -p $T/none/conf $T/none/run; OUT=$(FX_CONF=$T/none/conf FX_RUN=$T/none/run $X check 2>&1); RC=$?
 [ $RC = 2 ] && say ok "no settings file: exit 2 ($OUT)" || say no "no settings file: exit $RC: $OUT"
 echo "settings checks: $([ $bad = 0 ] && echo "all passed" || echo "$bad FAILED")"

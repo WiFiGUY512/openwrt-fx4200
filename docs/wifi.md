@@ -44,6 +44,10 @@ configuration per radio, and is driven by netifd through a small wireless handle
 (`lib/netifd/wireless/fxopen.sh`, and a `mac80211.sh` variant). Points worth knowing:
 
 - It takes OpenWrt's own option names. Which ones, and what happens to the rest, is the next section.
+- A network's place (a bridge, a VLAN of a bridge, routed, a tunnel) follows its `network` option as on any
+  OpenWrt device: the handler asks netifd and passes the answer on. See `networks.md`. In `src/files/`
+  since 2026-12-27 and proven in a virtual router; the unit in service still has the rule from before
+  (`lan` is `br-lan`, any other name N is `br-N`).
 - `wifi down`, `wifi up`, `wifi reload` and LuCI's Scan work. A killed hostapd is restarted by netifd.
 - netifd's default "reconfigure without teardown" clashed with the handler ("setup failed, retry=3" on every
   change). The radio sections carry `option reconf '0'`.
@@ -146,7 +150,7 @@ runs (OpenWrt 24.10's, under `qemu-user`): a line or value that build does not a
 and hostapd then stops for lack of a radio, as expected. A file with one wrong line added proves the reader
 does object.
 
-The cases (`cases.sh`), 68 checks, all passing on 2026-12-26:
+The cases (`cases.sh`), 92 checks, all passing on 2026-12-27:
 
 - settings shaped like the unit's own: nothing to say, and the files are byte for byte what the script
   before the change wrote;
@@ -154,7 +158,15 @@ The cases (`cases.sh`), 68 checks, all passing on 2026-12-26:
   from a file, and a WPA2 network for small devices), fixed channels;
 - an enterprise network, OWE, client mode, a short password, a network on a radio that does not exist,
   unknown options, `channel auto`, a 320 MHz width, a TKIP cipher: each named, none in the files;
-- an address list both ways, key holders made from the password, several WPA3 passwords, `sae_pwe`.
+- an address list both ways, key holders made from the password, several WPA3 passwords, `sae_pwe`;
+- a network name longer than 32 bytes or missing: refused (hostapd would not start the radio);
+- twelve Wi-Fi networks on twelve kinds of network (a bridge, a VLAN of a bridge, a bridge with a tagged
+  port, routed, the bridge form of before 21.02, two VXLAN tunnels' bridges, a plain port, none named, one
+  that is not there, two named, a bridge that exists but is not in the settings): the `bridge=` line each
+  gets, or none, and what `check` says.
+
+`src/tools/netlab/run.sh` is the other half: real netifd with this port's handler and stand-in interfaces,
+to see where netifd itself puts each kind. See `networks.md`.
 
 What this does not show: anything on air. Whether a client roams, whether the bridge port switch has its
 effect on the tunnel bridges, and whether the driver takes `rnr` are for a radio to say.

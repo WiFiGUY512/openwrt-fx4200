@@ -18,7 +18,7 @@ chmod +x ~/fx4200/files/etc/hotplug.d/*/* ~/fx4200/files/etc/init.d/* ~/fx4200/f
 # Wi-Fi key: built in from keys/wifi-key.txt (never in the repository) so it stays the same across reflashes; only
 # a build without that file falls back to a random key on first start.
 [ -s $W/keys/wifi-key.txt ] && { mkdir -p ~/fx4200/files/etc/fx; tr -d '\r\n' < $W/keys/wifi-key.txt > ~/fx4200/files/etc/fx/wifi-key; echo >> ~/fx4200/files/etc/fx/wifi-key; chmod 600 ~/fx4200/files/etc/fx/wifi-key; }
-make image PROFILE=generic FILES=$HOME/fx4200/files PACKAGES="luci ethtool ip-full ip-bridge iperf3 coreutils-stty tcpdump strace ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-uloop wireless-regdb iwinfo bird2 bird2c chrony tc-tiny -procd-ujail $FXXPKG" > ~/fx4200/ib.log 2>&1 || { grep -m5 -iE 'error|unknown package|cannot' ~/fx4200/ib.log; exit 1; }
+make image PROFILE=generic FILES=$HOME/fx4200/files PACKAGES="luci ethtool ip-full ip-bridge vxlan iperf3 coreutils-stty tcpdump strace ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-uloop wireless-regdb iwinfo bird2 bird2c chrony tc-tiny -procd-ujail $FXXPKG" > ~/fx4200/ib.log 2>&1 || { grep -m5 -iE 'error|unknown package|cannot' ~/fx4200/ib.log; exit 1; }
 T=$(ls bin/targets/armsr/armv8/*rootfs.tar.gz | head -1); echo "rootfs tar: $T $(stat -c %s $T)"
 R=$HOME/fx4200/owrt-root$FXTAG; sudo rm -rf $R; mkdir -p $R; sudo tar -xzf $T -C $R
 # Everything that came from owrt/files belongs to root, whoever owned it on the build machine: a key file owned by
@@ -30,7 +30,9 @@ sudo rm -f $R/etc/rc.d/S*chronyd $R/etc/rc.d/K*chronyd $R/etc/hotplug.d/iface/20
 sudo rm -rf $R/lib/modules; sudo mkdir -p $R/lib/modules; sudo cp -a $S/lib/modules/. $R/lib/modules/
 sudo sh -c "rm -f $R/etc/modules.d/* $R/etc/modules-boot.d/*"
 sudo mkdir -p $R/opt/fx/bin $R/opt/fx/lib
-# VXLAN, built for our kernel by wsl/vxlan.sh (Qualcomm's config has it off); loaded at start-up.
+# VXLAN: the settings side is OpenWrt's own package "vxlan" (in PACKAGES above, with OpenWrt's kmod-vxlan as its
+# dependency, whose module files went with the image builder's kernel a few lines up). The module for our kernel is
+# built by vxlan.sh (Qualcomm's config has it off) and loaded at start-up as kmod-vxlan's own file would.
 [ -f $W/build/vxlan.ko ] && { K=$(ls $R/lib/modules | grep "^5\.15\.[0-9]" | head -1); sudo cp $W/build/vxlan.ko $R/lib/modules/$K/vxlan.ko; sudo sh -c "echo vxlan > $R/etc/modules.d/50-vxlan"; }
 # Open Wi-Fi stack for kernels started with fxwifi=open (k3 on): backports 6.16 modules (wsl/bpfix16.sh, bp.sh 6.16,
 # strip16.sh), michael_mic (wsl/mmic.sh), and the open QCN9274 firmware from linux-firmware (firmware-2.bin plus its

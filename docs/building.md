@@ -233,8 +233,8 @@ printf 'obj-m += michael_mic.o\n' > $X/Makefile
 make -C ~/fx4200/msm-5.15 O=~/fx4200/out3 ... LOCALVERSION=$LV M=$X modules
 ```
 
-`michael_mic.ko` is needed by the open Wi-Fi driver (section 5). `vxlan.ko` is for tunnels in the gateway
-role and is optional. `vxlan.sh` builds against `~/fx4200/out` (build 2); the module also loads on the later
+`michael_mic.ko` is needed by the open Wi-Fi driver (section 5). `vxlan.ko` is for VXLAN tunnels, which
+are then plain OpenWrt settings (package `vxlan`, see `networks.md`); it stands in for OpenWrt's `kmod-vxlan`. `vxlan.sh` builds against `~/fx4200/out` (build 2); the module also loads on the later
 builds, because no symbol version changed.
 
 ### 2.10 Scripts with kernel-like names that build nothing
@@ -369,7 +369,7 @@ because those names clash with OpenWrt's own `make` variables.
 3. **Image builder run.**
 
    ```
-   make image PROFILE=generic FILES=$HOME/fx4200/files PACKAGES="luci ethtool ip-full ip-bridge iperf3 \
+   make image PROFILE=generic FILES=$HOME/fx4200/files PACKAGES="luci ethtool ip-full ip-bridge vxlan iperf3 \
        coreutils-stty tcpdump strace ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-uloop wireless-regdb iwinfo \
        bird2 bird2c chrony tc-tiny -procd-ujail $FXXPKG"
    ```
@@ -379,6 +379,7 @@ because those names clash with OpenWrt's own `make` variables.
    | `-procd-ujail` (removed) | **Failed with it:** at the first boots the jailed services (dnsmasq, the time service) crash-looped. The note of the time blamed missing kernel namespaces. A later note says our configuration has namespaces. The cause is not settled; the package stays out |
    | `coreutils-stty` | BusyBox here has no `stty`. The scripts for the lights and the battery set up a serial port with it |
    | `ip-bridge` | The `bridge` command, for VLAN filtering on the LAN bridge |
+   | `vxlan` | OpenWrt's own VXLAN settings (`proto 'vxlan'` in `/etc/config/network`), since 2026-12-27. It brings OpenWrt's `kmod-vxlan` along, whose module is for the image builder's kernel and goes in step 6 with the rest; step 7 puts in the one built for this kernel |
    | `ucode-mod-nl80211`, `-rtnl`, `-uloop` | Added when OpenWrt's own hostapd build came in. The notes do not say more |
    | `wireless-regdb`, `iwinfo` | Without the regulatory database every radio reports country "00"; `iwinfo` is what LuCI reads |
    | `chrony` | For GPS as a time source (step 5 switches its own start-up off) |
