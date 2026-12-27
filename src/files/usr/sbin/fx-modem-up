@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Mount the modem firmware volume for the running slot and boot the modem processor (stock: mounts-ab.sh + init-mss).
+[ "$(cat /sys/class/remoteproc/remoteproc0/state)" = running ] && exit 0
+mkdir -p /firmware
+if [ ! -d /firmware/image ]; then
+	slot=$(/usr/sbin/fx-abctl --boot_slot)
+	if [ "$slot" = "_b" ]; then name=modem_b; n=2; else name=modem; n=1; fi
+	m=$(grep -w "\"$name\"" /proc/mtd | sed 's/^mtd//; s/:.*//')
+	[ -n "$m" ] || exit 1
+	[ -e /sys/class/ubi/ubi${n}_0 ] || ubiattach -m $m -d $n /dev/ubi_ctrl 2>/dev/null   # stock ubiattach attaches, then crashes on exit here: check the result instead
+	i=0; while [ $i -lt 10 ] && [ ! -e /sys/class/ubi/ubi${n}_0 ]; do sleep 1; i=$((i+1)); done
+	mount -t ubifs ubi${n}_0 /firmware -o ro || exit 1
+fi
+grep -q /firmware/image /sys/module/firmware_class/parameters/path || echo -n /firmware/image > /sys/module/firmware_class/parameters/path
+[ "$1" = "nostart" ] && exit 0
+echo start > /sys/class/remoteproc/remoteproc0/state

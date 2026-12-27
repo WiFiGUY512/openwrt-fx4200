@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# /etc/fx/gateway.conf : what "fx-gateway apply" sets. Copy this file to gateway.conf and put your own site in it.
+# Nothing here is used until you run fx-gateway apply. Every address below is an example.
+UPLINK=eth1                        # the jack to your core switch or router (eth1 = the 2.5G jack marked WAN)
+ADDR=10.0.0.2                      # this router's address on that link
+MASK=255.255.255.252
+PEER=10.0.0.1                      # the other end of the link
+INSIDE="192.168.1.0/24"            # your inside networks, reached through PEER (space separated)
+OSPF=""                            # OSPF area on the uplink, e.g. "0.0.0.0": learn the core's routes and announce a default route
+                                   # only while this router has a way out. Empty = off (the INSIDE routes above are then all there is).
+                                   # More (network type, timers, key, which devices count as a way out): see the top of /usr/sbin/fx-ospf
+NOLEAK="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"   # addresses that must never go out by cellular (inside ranges); empty = no such rule
+MSS=1360                           # cap on TCP segment size over cellular; empty = no cap
+NAMES=""                           # names your inside DNS answers, e.g. "/example.lan/10.0.0.53"
+REBIND=""                          # your own domains whose names resolve to inside addresses, e.g. "example.lan home.example.com"
+ZONE="UTC0"; ZONENAME="UTC"        # time zone, e.g. ZONE="CST6CDT,M3.2.0,M11.1.0"; ZONENAME="America/Chicago"
+HOLD=300                           # seconds before "apply" undoes itself unless "fx-gateway confirm" is run
+
+# Optional: layer-2 tunnels (VXLAN) to the core, each ending in a bridge a Wi-Fi network can join.
+TUNNELS=""                         # "number:name ..." e.g. "10:iot 20:core" makes br-iot on VXLAN 10 and br-core on 20
+VTEP=""                            # the core's tunnel address
+# Optional: Wi-Fi networks on those bridges, one per line: bridge name|radio (2g or 5g, or a radio's name in /etc/config/wireless)|network name
+# The key of each is the single line in /etc/fx/wifi-keys/<bridge name> (root only).
+WIFI=""
+# A full-size frame inside a tunnel is 50 bytes longer than the uplink's frame size, and a switch at the far end
+# does not join the two pieces it would be sent in. TUNFRAME lets tunnel packets of up to that many bytes leave
+# whole, by a route to VTEP (1600 is enough). The far end's port must take such frames.
+TUNFRAME=""
+# Do not raise the uplink's own frame size (MTU) instead: on this hardware that, followed by a Wi-Fi restart,
+# restarts the system (SMMU "TLB sync timed out", seen 2026-12-24, and again 2026-12-25 on the open Wi-Fi driver).

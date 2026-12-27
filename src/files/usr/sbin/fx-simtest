@@ -1,0 +1,169 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-simtest: one watched first try of a SIM, with nobody connected. The radio is kept off until the recorder runs,
+# so the modem's very first word with the network is on record, second by second (uptime, not the clock).
+#   fx-simtest arm      keep the radio off from the next start on and run the test at that start
+#   fx-simtest disarm   back to normal: radio on, the cellular watcher on
+#   fx-simtest status
+#   fx-simtest run [dry]   the test itself (started by /etc/init.d/fx-simtest); dry = no SIM needed, short waits
+# Record: /etc/fx/simtest/<n>/  (log = what happened, poll = each change of state, sysinfo/scan/sim.* = the modem's own words)
+A=/etc/fx/simtest-armed; O=/etc/fx/cellwatch-off; T=/etc/fx/simtest
+Q=/usr/sbin/fx-qmi
+up() { cut -d. -f1 /proc/uptime; }
+ask() { $Q "$@" 2>&1 </dev/null | grep -v '^\[qrtr'; }
+log() { echo "$(up) $*" >> $D/log; logger -t fx-simtest "$*"; sync; }
+mode() { ask --dms-get-operating-mode | sed -n "s/.*Mode: '\([^']*\)'.*/\1/p"; }
+simstate() {	# card state / first application's state
+	ask --uim-get-card-status | awk -F"'" '/Card state:/{c=$2} /Application state:/{if(a=="")a=$2} END{print (c==""?"?":c) "/" (a==""?"-":a)}'
+}
+serving() {	# registration | radio | network | detail
+	ask --nas-get-serving-system | awk -F"'" '
+		/Registration state:/{r=$2} /\[0\]: /{if(t=="")t=$2} /MCC:/{if(m=="")m=$2} /MNC:/{if(n=="")n=$2}
+		/Status:/{if(s=="")s=$2} /Forbidden:/{f=$2} /Roaming status:/{o=$2}
+		END{print r " | " t " | " m "-" n " | status " s " forbidden " f " roaming " o}'
+}
+selection() { ask --nas-get-system-selection-preference | grep -E 'Mode preference|Network selection|Manual|MCC|MNC|Roaming preference|Acquisition' | tr -d '\t' | tr '\n' ';'; }
+profile1() { ask --wds-get-profile-list=3gpp | awk -F"'" '/\[1\]/{p=1} p&&/APN:/{a=$2} p&&/PDP type:/{t=$2; exit} END{print a "|" t}'; }
+
+poller() {	# every second: a line when anything changed, and the modem's full view at each change
+	local last= now s i=0
+	while [ -e $D/polling ]; do
+		s="$(simstate) | $(serving)"
+		if [ "$s" != "$last" ]; then
+			last=$s; echo "$(up) $s" >> $D/poll
+			{ echo "== $(up) $s"; ask --nas-get-system-info; } >> $D/sysinfo
+		fi
+		i=$((i+1)); [ $((i % 10)) = 0 ] && echo "$(up) signal $(ask --nas-get-signal-info | tr -d '\t' | grep -v n/a | tr '\n' ' ')" >> $D/signal
+		sleep 1
+	done
+}
+registered() { case "$(serving)" in registered*) return 0;; esac; return 1; }
+watch() {	# watch SECONDS: until registered or the time is up
+	local t=$1 i=0
+	while [ $i -lt $t ]; do registered && return 0; sleep 2; i=$((i+2)); done
+	return 1
+}
+radio() { ask --dms-set-operating-mode=$1 > /dev/null; sleep 2; log "radio set to $1: now $(mode)"; }
+simfiles() {	# the SIM's own notes on where it was refused or last registered (kept on the unit, never shown)
+	{ echo "== $1 at $(up)"
+	  echo "-- forbidden networks (6F7B)"; ask --uim-read-transparent=0x3F00,0x7FFF,0x6F7B
+	  echo "-- last LTE registration (6FE3)"; ask --uim-read-transparent=0x3F00,0x7FFF,0x6FE3
+	  echo "-- last 5G registration (5FC0/4F01)"; ask --uim-read-transparent=0x3F00,0x7FFF,0x5FC0,0x4F01
+	  echo "-- card"; ask --uim-get-card-status | grep -v -iE 'iccid|imsi'
+	  echo "-- home"; ask --nas-get-home-network; } >> $D/sim 2>&1
+}
+proof() {	# the session and traffic over the cellular link, with the wired uplink out of the way
+	local i=0
+	log "registered: $(serving); starting the session (ifup wwan)"
+	ifdown wan 2>/dev/null; ifdown wan6 2>/dev/null
+	ifup wwan
+	while [ $i -lt 90 ]; do
+		[ "$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.up')" = true ] && break
+		sleep 3; i=$((i+3))
+	done
+	sleep 12
+	log "session: wwan up=$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.up') clat up=$(ubus call network.interface.clat status 2>/dev/null | jsonfilter -e '@.up')"
+	/usr/sbin/fx-cell status </dev/null > $D/cell.$1 2>&1
+	{ ip -br addr | sed -E 's/([0-9a-f]{1,4}:){3}[0-9a-f:]+/<v6>/g'; ip route; ip -6 route | sed -E 's/([0-9a-f]{1,4}:){3}[0-9a-f:]+/<v6>/g'; } > $D/net.$1 2>&1
+	log "ping v6: $(ping -6 -c3 -W2 2606:4700:4700::1111 2>&1 | tail -2 | tr '\n' ' ')"
+	log "ping v4: $(ping -c3 -W2 1.1.1.1 2>&1 | tail -2 | tr '\n' ' ')"
+	/usr/sbin/fx-cellcheck run wwan > $D/check.$1 2>&1 </dev/null
+	log "check: $(head -c 300 /var/run/fx-cell/verdict 2>/dev/null | tr '\n' ' ')"
+	[ -x /usr/sbin/fx-trial ] && FXTRIAL_DOWN=4 FXTRIAL_UP=4 /usr/sbin/fx-trial into $D snap.$1 net.$1 ipa.$1 >/dev/null 2>&1 </dev/null
+	log "speed: $(grep -a -iE 'mbit|kbit' $D/net.$1 2>/dev/null | head -6 | tr '\n' ';' | cut -c1-400)"
+}
+
+run() {
+	local dry=$1 n i m s home apn old oldapn oldtype ok= w1=180 w2=120
+	[ -n "$dry" ] && { w1=10; w2=6; }
+	n=$(( $(ls $T 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1) + 1 )); D=$T/$n; mkdir -p $D
+	log "test $n starts${dry:+ (dry run)}; kernel $(uname -r | cut -c1-20)"
+	touch $O      # the watcher keeps its hands off while this runs
+	i=0; while :; do m=$(mode); [ -n "$m" ] && break; [ $i -ge 120 ] && { log "the modem did not answer in 120 s: nothing done"; finish; return 1; }; sleep 2; i=$((i+2)); done
+	log "modem answers; radio mode: $m"
+	case "$m" in online) log "NOTE: the radio was already on, so a first try may have happened unseen";; esac
+	touch $D/polling; poller &
+	i=0; while :; do s=$(simstate); case "$s" in present/ready|present/illegal|present/pin*|present/puk*) break;; esac; [ $i -ge 60 ] && break; sleep 2; i=$((i+2)); done
+	log "SIM: $s"
+	home=$(ask --nas-get-home-network | awk -F"'" '/MCC:/{m=$2} /MNC:/{n=$2} END{print m n}')
+	log "home network of the SIM: ${home:-not read}"
+	if [ -z "$dry" ]; then
+		case "$s" in
+		present/ready) ;;
+		absent*|\?*) log "no SIM is seen in the slot the modem uses ($s): nothing to test"; finish; return 1;;
+		*) log "NOTE: with the radio still off the SIM already reads \"$s\", before any word with a network";;
+		esac
+	fi
+	simfiles before
+	old=$(profile1); oldapn=${old%|*}; oldtype=${old#*|}; apn=$(uci -q get network.wwan.apn)
+	echo "$old" > $T/profile1-before; selection > $T/selection-before
+	log "before: profile 1 = $old; $(cat $T/selection-before)"
+	if [ -n "$apn" ] && [ "$apn" != "$oldapn" ]; then
+		ask --wds-modify-profile="3gpp,1,apn=$apn,pdp-type=IPV4V6" > /dev/null
+		log "profile 1 now: $(profile1)"
+	fi
+	if [ -n "$home" ] && [ -z "$dry" ]; then
+		ask --nas-set-system-selection-preference="manual=$home" > $D/setsel 2>&1
+		log "selection set to manual $home: $(selection)"
+	fi
+
+	# Try 1: this network only, the right connection name, watched from the first second.
+	radio online
+	if watch $w1; then ok=manual; [ -z "$dry" ] && proof manual; else log "try 1 (manual $home): not registered after $w1 s: $(simstate) | $(serving)"; fi
+	ask --nas-get-system-info > $D/sysinfo.after1 2>&1
+	simfiles after1
+
+	# Try 2: the modem chooses by itself, as the gateway would run.
+	radio low-power
+	ask --nas-set-system-selection-preference="automatic" >> $D/setsel 2>&1
+	log "selection back to automatic: $(selection)"
+	sleep 3; radio online
+	if watch $w2; then
+		ok="$ok automatic"; [ -z "$dry" ] && [ "$ok" = " automatic" ] && proof automatic
+		log "try 2 (automatic): registered: $(serving)"
+	else log "try 2 (automatic): not registered after $w2 s: $(simstate) | $(serving)"; fi
+	ask --nas-get-system-info > $D/sysinfo.after2 2>&1
+	simfiles after2
+	if [ -z "$ok" ] && [ -z "$dry" ]; then
+		log "scanning for networks (up to 3 min)"; ask --nas-network-scan > $D/scan 2>&1
+		log "scan: $(grep -c 'MCC' $D/scan) lines; $(grep -B3 -A0 "Status" $D/scan | grep -E "MNC|Status" | tr -d '\t' | tr '\n' ' ' | cut -c1-600)"
+	fi
+
+	# Leave it right.
+	if [ -z "$ok" ] || [ -n "$dry" ]; then
+		[ -n "$oldapn" ] && [ "$(profile1)" != "$old" ] && { ask --wds-modify-profile="3gpp,1,apn=$oldapn,pdp-type=IPV4V6" > /dev/null; log "profile 1 put back: $(profile1)"; }
+	else
+		log "profile 1 kept at $(profile1): it registered with it"
+	fi
+	log "RESULT: registered with: ${ok:-nothing}"
+	finish
+}
+finish() {
+	rm -f $D/polling; sleep 2
+	[ "$(mode)" = online ] || ask --dms-set-operating-mode=online > /dev/null
+	rm -f $A $O
+	/etc/init.d/fx-simtest disable 2>/dev/null
+	ifup wan 2>/dev/null; ifup wan6 2>/dev/null
+	log "finished: radio $(mode); $(selection); the watcher is on again"
+	sync
+}
+
+case "$1" in
+arm)
+	touch $A $O; mkdir -p $T
+	ifdown wwan 2>/dev/null
+	$Q --dms-set-operating-mode=persistent-low-power >/dev/null 2>&1 </dev/null; sleep 2
+	/etc/init.d/fx-simtest enable
+	echo "armed: radio is $(mode); the test runs at the next start";;
+disarm)
+	rm -f $A $O; /etc/init.d/fx-simtest disable 2>/dev/null
+	$Q --dms-set-operating-mode=online >/dev/null 2>&1 </dev/null; sleep 2
+	echo "not armed: radio is $(mode)";;
+status)
+	[ -e $A ] && echo armed || echo "not armed"
+	echo "radio: $(mode); SIM: $(simstate); $(serving)"
+	n=$(ls $T 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1); [ -n "$n" ] && tail -5 $T/$n/log;;
+run) run "$2";;
+*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

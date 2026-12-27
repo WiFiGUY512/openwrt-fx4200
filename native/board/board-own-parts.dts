@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (C) 2026 Christopher Griffin
+/*
+ * Inseego Wavemaker FX4200 (hardware FX4210): 5G router on Qualcomm SDX72.
+ * SDX72 and SDX75 are one family (Qualcomm's own tree calls both "sdxpinn"); the board follows Qualcomm's
+ * "SDXPINN IDP CPE V2" reference design, so this starts from mainline's sdx75-idp.
+ *
+ * FIRST STEP of the native (mainline kernel) port, NOT yet booted on the unit:
+ *   in:   CPUs, clocks, pin control, serial console, USB (device mode), NAND, PMICs, modem processor,
+ *         the three PCIe ports: Wi-Fi (QCN9274) and the two LAN chips (RTL8168H); needs native/patches/0001, 0002
+ *   out:  the two 2.5G Ethernet MACs,
+ *         IPA (cellular data path), thermal sensors, watchdog: mainline's sdx75.dtsi has no nodes for them yet
+ *         (see native/GAPS.md).
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include "sdx75-idp.dts"
+
+/ {
+	model = "Inseego Wavemaker FX4200";
+	compatible = "inseego,fx4200", "qcom,sdx75";
+
+	/* The boot loader (abl) picks a device tree by these two; values of the unit's own tree. */
+	qcom,msm-id = <0x244 0x10000>, <0x262 0x10000>, <0x22c 0x10000>, <0x261 0x10000>;
+	qcom,board-id = <0x3020022 0x403>;
+
+	reserved-memory {
+		/*
+		 * Same place and sizes as the vendor kernel's: what this kernel prints can be read after a
+		 * restart from the vendor kernel (/sys/fs/pstore), the only log there is without a serial port.
+		 */
+		ramoops@a0800000 {
+			compatible = "ramoops";
+			reg = <0x0 0xa0800000 0x0 0x100000>;
+			record-size = <0x4000>;
+			console-size = <0x4000>;
+			pmsg-size = <0x4000>;
+		};
+	};
+
+	/* 3.3 V for the Wi-Fi module, switched by a pin ("pinn_wkk0_vreg" in the vendor tree) */
+	vreg_wlan_3p3: regulator-wlan-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan_3p3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 82 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* Core supplies of the two Ethernet PHYs, each switched by a pin */
+	vreg_ethphy0_0p7: regulator-ethphy0-0p7 {
+		compatible = "regulator-fixed";
+		regulator-name = "ethphy0_0p7";
+		regulator-min-microvolt = <700000>;
+		regulator-max-microvolt = <700000>;
+		gpio = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+	};
+
+	vreg_ethphy1_1p05: regulator-ethphy1-1p05 {
+		compatible = "regulator-fixed";
+		regulator-name = "ethphy1_1p05";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		gpio = <&tlmm 88 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+	};
+};
+
+/* PCIe port 0: the Wi-Fi module (Qualcomm QCN9274, two lanes) */
+&pcie0 {
+	perst-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
+
+	pinctrl-0 = <&pcie0_default_state>;
+	pinctrl-names = "default";
+
+	vpcie3v3-supply = <&vreg_wlan_3p3>;
+
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l4b_0p88>;
+	vdda-pll-supply = <&vreg_l1b_1p2>;
+
+	status = "okay";
+};
+
+/* PCIe port 1: LAN chip (Realtek RTL8168H), two lanes wired, the chip uses one */
+&pcie1 {
+	perst-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 123 GPIO_ACTIVE_HIGH>;
+
+	pinctrl-0 = <&pcie1_default_state>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+&pcie1_phy {
+	vdda-phy-supply = <&vreg_l4b_0p88>;
+	vdda-pll-supply = <&vreg_l1b_1p2>;
+
+	status = "okay";
+};
+
+/* PCIe port 2: LAN chip (Realtek RTL8168H) */
+&pcie2 {
+	perst-gpios = <&tlmm 122 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 120 GPIO_ACTIVE_HIGH>;
+
+	pinctrl-0 = <&pcie2_default_state>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+&pcie2_phy {
+	vdda-phy-supply = <&vreg_l4b_0p88>;
+	vdda-pll-supply = <&vreg_l1b_1p2>;
+
+	status = "okay";
+};
+
+/* ETH-BEGIN */
+/* Ethernet MAC 0: 2.5G PHY (Qualcomm QCA8081) at MDIO address 0x1c */
+&ethernet0 {
+	phy-mode = "2500base-x";
+	phy-handle = <&ethphy0>;
+
+	pinctrl-0 = <&ethernet0_default_state>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	mdio {
+		compatible = "snps,dwmac-mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ethphy0: ethernet-phy@1c {
+			compatible = "ethernet-phy-id004d.d101";
+			reg = <0x1c>;
+			interrupts-extended = <&tlmm 97 IRQ_TYPE_LEVEL_LOW>;
+			reset-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+			reset-assert-us = <11000>;
+			reset-deassert-us = <70000>;
+		};
+	};
+};
+
+/* Ethernet MAC 1: 2.5G PHY (Qualcomm QCA8081) at MDIO address 0x18 */
+&ethernet1 {
+	phy-mode = "2500base-x";
+	phy-handle = <&ethphy1>;
+
+	pinctrl-0 = <&ethernet1_default_state>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	mdio {
+		compatible = "snps,dwmac-mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ethphy1: ethernet-phy@18 {
+			compatible = "ethernet-phy-id004d.d101";
+			reg = <0x18>;
+			interrupts-extended = <&tlmm 109 IRQ_TYPE_LEVEL_LOW>;
+			reset-gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
+			reset-assert-us = <11000>;
+			reset-deassert-us = <70000>;
+		};
+	};
+};
+
+/* ETH-END */
+
+/* SER-BEGIN */
+&serdes0 {
+	phy-supply = <&vreg_l1b_1p2>;
+
+	status = "okay";
+};
+
+&serdes1 {
+	phy-supply = <&vreg_l1b_1p2>;
+
+	status = "okay";
+};
+
+/* SER-END */
+
+/* TLMM-BEGIN */
+	ethernet0_default_state: ethernet0-default-state {
+		mdc-pins {
+			pins = "gpio94";
+			function = "eth0_mdc";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		mdio-pins {
+			pins = "gpio95";
+			function = "eth0_mdio";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		phy-reset-pins {
+			pins = "gpio96";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		phy-intr-pins {
+			pins = "gpio97";
+			function = "gpio";
+			drive-strength = <8>;
+			bias-pull-up;
+		};
+	};
+
+	ethernet1_default_state: ethernet1-default-state {
+		mdc-pins {
+			pins = "gpio106";
+			function = "eth1_mdc";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		mdio-pins {
+			pins = "gpio107";
+			function = "eth1_mdio";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		phy-reset-pins {
+			pins = "gpio108";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		phy-intr-pins {
+			pins = "gpio109";
+			function = "gpio";
+			drive-strength = <8>;
+			bias-pull-up;
+		};
+	};
+/* TLMM-END */
+
+/* XPCS-BEGIN */
+&xpcs0 {
+	status = "okay";
+};
+
+&xpcs1 {
+	status = "okay";
+};
+
+/* XPCS-END */
+
+/* No SD/eMMC on this board: the system is on NAND. */
+&sdhc {
+	status = "disabled";
+};

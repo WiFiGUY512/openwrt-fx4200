@@ -1,0 +1,52 @@
+--- a/Documentation/devicetree/bindings/phy/qcom,sa8775p-dwmac-sgmii-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,sa8775p-dwmac-sgmii-phy.yaml
+@@ -20,7 +20,9 @@
+           - enum:
+               - qcom,qcs8300-dwmac-sgmii-phy
+           - const: qcom,sa8775p-dwmac-sgmii-phy
+-      - const: qcom,sa8775p-dwmac-sgmii-phy
++      - enum:
++          - qcom,sa8775p-dwmac-sgmii-phy
++          - qcom,sdx75-dwmac-sgmii-phy
+ 
+   reg:
+     items:
+@@ -39,6 +41,16 @@
+   "#phy-cells":
+     const: 0
+ 
++  "#clock-cells":
++    const: 1
++
++  clock-output-names:
++    items:
++      - description: RX clock
++      - description: TX clock
++      - description: MAC RX clock
++      - description: MAC TX clock
++
+ required:
+   - compatible
+   - reg
+@@ -46,6 +58,21 @@
+   - clocks
+   - clock-names
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sdx75-dwmac-sgmii-phy
++    then:
++      required:
++        - "#clock-cells"
++        - clock-output-names
++    else:
++      properties:
++        "#clock-cells": false
++        clock-output-names: false
++
+ additionalProperties: false
+ 
+ examples:

@@ -1,0 +1,41 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# FX4200 hardware bring-up on the stock kernel: LAN driver, USB gadget, lights.
+START=05
+boot() {
+	# Light controller (board MCU on /dev/ttyHS0, 115200): Inseego's kernel driver holds its reset line (gpio 23) high
+	# and sets the port speed. On our own kernel nothing does, so do both here.
+	if [ ! -d /sys/mifi ]; then
+		b=$(for c in /sys/class/gpio/gpiochip*; do [ "$(cat $c/label)" = f000000.pinctrl ] && cat $c/base; done)
+		[ -n "$b" ] && { echo $((b + 23)) > /sys/class/gpio/export 2>/dev/null; echo high > /sys/class/gpio/gpio$((b + 23))/direction 2>/dev/null; }
+	fi
+	stty -F /dev/ttyHS0 115200 raw -echo 2>/dev/null
+	# Front screen on our own kernel: no Inseego driver, so hand its SPI device to spidev for fx-lcd.
+	if [ ! -e /dev/fb0 ] && [ -d /sys/bus/spi/drivers/spidev ] && [ ! -e /dev/spidev0.0 ]; then
+		# The device tree's "mifi_led" entry is really the panel's drive-supply pin (gpio 74); the stock LED driver grabs it
+		# and blocks the screen, so release it first.
+		echo soc:mifi_led > /sys/bus/platform/drivers/leds-gpio/unbind 2>/dev/null
+		echo spidev > /sys/bus/spi/devices/spi0.0/driver_override; echo spi0.0 > /sys/bus/spi/drivers/spidev/bind
+	fi
+	/usr/sbin/fx-byname
+	# A kernel crash restarts the router (like stock) instead of parking in Qualcomm crash-dump mode, which needs the power pulled.
+	echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null
+	echo 0 > /sys/module/qcom_ramdump/parameters/enable_dump_collection 2>/dev/null
+	echo 0 > /sys/kernel/dload/emmc_dload 2>/dev/null
+	grep -q pstore /proc/mounts || mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+	M=/lib/modules
+	[ -e $M/qca_phy.ko ] && insmod $M/qca_phy.ko 2>/dev/null
+	insmod $M/emac/r8168.ko 2>/dev/null
+	mount -t configfs none /sys/kernel/config 2>/dev/null
+	G=/sys/kernel/config/usb_gadget/fx
+	mkdir -p $G && cd $G && {
+		echo 0x1d6b > idVendor; echo 0x0104 > idProduct
+		mkdir -p strings/0x409 configs/c.1/strings/0x409
+		echo fx4200 > strings/0x409/serialnumber; echo OpenWrt > strings/0x409/manufacturer; echo "FX4200 OpenWrt" > strings/0x409/product
+		echo "ncm+acm" > configs/c.1/strings/0x409/configuration
+		mkdir -p functions/ncm.usb0 functions/acm.GS0
+		ln -s functions/ncm.usb0 configs/c.1/ 2>/dev/null; ln -s functions/acm.GS0 configs/c.1/ 2>/dev/null
+		ls /sys/class/udc | head -1 > UDC
+	}
+}

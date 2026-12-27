@@ -1,0 +1,144 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Christopher Griffin
+
+# The modem processor takes its firmware from a UBI volume of its own, one
+# for each boot slot ("modem", "modem_b"), with the files in its "image"
+# directory. The kernel asks for them under the name the device tree gives,
+# so that directory is put where that name points to, then the processor is
+# started. Every step that fails says so in the log and ends the start.
+
+START=30
+STOP=85
+
+MNT=/var/run/qcom-modem
+FW=/lib/firmware
+
+say() {
+	logger -t qcom-modem-boot -p "daemon.$1" "$2"
+}
+
+# sysfs directory of the modem's remote processor
+modem_rproc() {
+	local d
+
+	for d in /sys/class/remoteproc/remoteproc*; do
+		[ "$(cat "$d/name" 2>/dev/null)" = modem ] || continue
+		echo "$d"
+		return 0
+	done
+	return 1
+}
+
+# number of the MTD partition with the given name
+mtd_number() {
+	sed -n "s/^mtd\([0-9]*\):.* \"$1\"\$/\1/p" /proc/mtd
+}
+
+# the UBI device that sits on the given MTD partition, once attached
+ubi_of_mtd() {
+	local d
+
+	for d in /sys/class/ubi/ubi[0-9]*; do
+		[ -e "$d/mtd_num" ] || continue
+		[ "$(cat "$d/mtd_num")" = "$1" ] || continue
+		echo "${d##*/}"
+		return 0
+	done
+	return 1
+}
+
+# mount the firmware volume of the running slot, read-only, on $MNT
+mount_volume() {
+	local part mtd ubi
+
+	grep -q " $MNT ubifs " /proc/mounts && return 0
+
+	# The boot loader names the running slot in one of two ways (as qcom-abslot
+	# reads it): a slot suffix, or the root volume it adds to the command line.
+	part=modem
+	grep -qE 'androidboot\.slot_suffix=_b|root=ubi[0-9]*:rootfs_b' /proc/cmdline && part=modem_b
+	mtd="$(mtd_number "$part")"
+	[ -n "$mtd" ] || {
+		say err "no flash partition \"$part\""
+		return 1
+	}
+
+	ubi="$(ubi_of_mtd "$mtd")" || {
+		ubiattach -m "$mtd" >/dev/null 2>&1
+		ubi="$(ubi_of_mtd "$mtd")"
+	}
+	[ -n "$ubi" ] || {
+		say err "partition \"$part\" (mtd$mtd) holds no UBI"
+		return 1
+	}
+
+	mkdir -p "$MNT"
+	mount -t ubifs -o ro "${ubi}_0" "$MNT" || {
+		say err "volume 0 of $ubi (\"$part\") cannot be mounted"
+		return 1
+	}
+}
+
+# make the directory the kernel will ask for ($1, below $FW) show the files
+provide_firmware() {
+	local dir="$FW/$1"
+
+	grep -q " $dir " /proc/mounts && return 0
+	mount_volume || return 1
+	[ -d "$MNT/image" ] || {
+		say err "the firmware volume has no \"image\" directory"
+		return 1
+	}
+	mkdir -p "$dir" && mount -o bind "$MNT/image" "$dir" || {
+		say err "cannot put the firmware at $dir"
+		return 1
+	}
+}
+
+start() {
+	local rproc name
+
+	rproc="$(modem_rproc)" || {
+		say err "the kernel has no modem processor (device tree or driver)"
+		return 1
+	}
+	[ "$(cat "$rproc/state")" = running ] && return 0
+
+	name="$(cat "$rproc/firmware")"
+	if [ ! -e "$FW/$name" ]; then
+		case "$name" in
+		*/*) provide_firmware "${name%/*}" || return 1 ;;
+		esac
+	fi
+	[ -e "$FW/$name" ] || {
+		say err "firmware $name not found"
+		return 1
+	}
+
+	# The IPA driver has to be there before the modem starts: it is told
+	# about the start, and sets up the modem's side of the data path then.
+	[ -d /sys/module/ipa ] || modprobe ipa ||
+		say warn "IPA driver not loaded: the modem will have no data path"
+
+	echo start > "$rproc/state" 2>/dev/null
+	[ "$(cat "$rproc/state")" = running ] || {
+		say err "the modem did not start (state: $(cat "$rproc/state")); see the kernel log"
+		return 1
+	}
+	say notice "modem running, firmware $name"
+}
+
+stop() {
+	local rproc name
+
+	rproc="$(modem_rproc)" || return 0
+	[ "$(cat "$rproc/state")" = running ] && echo stop > "$rproc/state" 2>/dev/null
+
+	name="$(cat "$rproc/firmware")"
+	case "$name" in
+	*/*) umount "$FW/${name%/*}" 2>/dev/null ;;
+	esac
+	umount "$MNT" 2>/dev/null
+	return 0
+}

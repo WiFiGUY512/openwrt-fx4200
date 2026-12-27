@@ -1,0 +1,72 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-signal: how well the cellular carrier was heard, minute by minute for a day and hour by hour for a month.
+#   fx-signal run             the keeper (started by /etc/init.d/fx-signal): one reading a minute
+#   fx-signal tick            one reading now
+#   fx-signal show [MINUTES]  JSON for the page: the last MINUTES readings (180 unless said, at most 1440)
+#   fx-signal show hours      JSON for the page: the hours kept
+# A reading is what "fx-radio json" says of the first carrier: band, width, RSRP, RSRQ, SINR, and how many more
+# carriers the modem lists. Nothing that says where the router is: no cell, no tower, no area. A minute in which
+# the modem gave no carrier is kept as a gap.
+# Kept: the minutes in /var/run/fx-signal/log (memory, gone at a restart), at most a day. When the hour changes,
+# the hour that ended becomes one line in /etc/fx/signal-hours (flash, one short write an hour): readings, gaps,
+# average, lowest and highest RSRP and SINR, the band most used. At most 31 days. An hour in which the router
+# restarted holds only the readings after the restart.
+RUN=${FXSIGNAL_RUN:-/var/run/fx-signal}; KEEP=${FXSIGNAL_KEEP:-/etc/fx/signal-hours}; RADIO=${FXSIGNAL_RADIO:-/usr/sbin/fx-radio json}
+EVERY=${FXSIGNAL_EVERY:-60}; MINUTES=1440; HOURS=744
+now() { date ${FXSIGNAL_NOW:+-d "$FXSIGNAL_NOW"} "$@"; }
+val() { echo "$J" | jsonfilter -e "$1" 2>/dev/null | head -n 1; }
+dec() { case "$1" in ''|-|.|*[!0-9.-]*|?*-*|*.*.*) echo -;; *) echo "$1";; esac; }
+word() { case "$1" in ''|*[!A-Za-z0-9]*) echo -;; *) echo "$1";; esac; }
+# one hour of the minute log as one line: hour, readings, gaps, RSRP average low high, SINR average low high, band
+hour_line() {
+	awk -v h="$1" '$2 == h { if ($6 == "-" || $8 == "-") { gaps++; next }
+			n++; p += $6; s += $8; if (n == 1 || $6 < pl) pl = $6; if (n == 1 || $6 > ph) ph = $6
+			if (n == 1 || $8 < sl) sl = $8; if (n == 1 || $8 > sh) sh = $8; b[$4]++ }
+		END { if (!n && !gaps) exit
+			for (k in b) if (b[k] > top) { top = b[k]; band = k }
+			if (n) printf "%s %d %d %.1f %.1f %.1f %.1f %.1f %.1f %s\n", h, n, gaps, p / n, pl, ph, s / n, sl, sh, band
+			else printf "%s 0 %d - - - - - - -\n", h, gaps }' $RUN/log
+}
+tick() {
+	local t h last more also
+	mkdir -p $RUN; t=$(now +%s); h=$(now +%F-%H)
+	[ "$(now +%Y)" -ge 2025 ] || return 0	# the clock is not set yet
+	J=$($RADIO 2>/dev/null)
+	more=$(echo "$J" | jsonfilter -e '@.carriers[*].channel' 2>/dev/null | wc -l); also=$(echo "$J" | jsonfilter -e '@.also[*].channel' 2>/dev/null | wc -l)
+	more=$((more + also - 1)); [ "$more" -ge 0 ] || more=0
+	# a clock that was set back: what is in the log would lie about its times
+	last=$(tail -n 1 $RUN/log 2>/dev/null | cut -d' ' -f1); case "$last" in ''|*[!0-9]*) last=0;; esac
+	[ "$t" -ge "$last" ] || : > $RUN/log
+	if [ -f $RUN/hour ] && [ "$(cat $RUN/hour)" != "$h" ]; then
+		hour_line "$(cat $RUN/hour)" >> $KEEP
+		[ "$(wc -l < $KEEP)" -le $((HOURS + 24)) ] || { tail -n $HOURS $KEEP > $KEEP.new && mv $KEEP.new $KEEP; }
+	fi
+	echo "$h" > $RUN/hour
+	echo "$t $h $(word "$(val '@.carriers[0].tech')") $(word "$(val '@.carriers[0].band')") $(dec "$(val '@.carriers[0].width_mhz')") $(dec "$(val '@.carriers[0].rsrp')") $(dec "$(val '@.carriers[0].rsrq')") $(dec "$(val '@.carriers[0].sinr')") $more" >> $RUN/log
+	[ "$(wc -l < $RUN/log)" -le $((MINUTES + 60)) ] || { tail -n $MINUTES $RUN/log > $RUN/log.new && mv $RUN/log.new $RUN/log; }
+}
+case "$1" in
+run)
+	trap 'exit 0' TERM INT
+	while :; do sleep $EVERY & wait $!; tick; done;;
+tick) tick;;
+show)
+	if [ "$2" = hours ]; then
+		printf '{"hours":['
+		grep '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9]* [0-9]* [0-9.-]* [0-9.-]* [0-9.-]* [0-9.-]* [0-9.-]* [0-9.-]* [A-Za-z0-9-]*$' $KEEP 2>/dev/null | tail -n $HOURS |
+			awk 'function v(x) { return x == "-" ? "null" : x }
+				{ printf "%s[\"%s\",%d,%d,%s,%s,%s,%s,%s,%s,\"%s\"]", (NR > 1 ? "," : ""), $1, $2, $3, v($4), v($5), v($6), v($7), v($8), v($9), $10 }'
+		echo ']}'
+	else
+		n=${2:-180}; case "$n" in *[!0-9]*) n=180;; esac; [ "$n" -ge 1 ] && [ "$n" -le $MINUTES ] || n=180
+		t=$(now +%s); last=$(tail -n 1 $RUN/log 2>/dev/null | cut -d' ' -f1); case "$last" in ''|*[!0-9]*) last=0;; esac
+		printf '{"now":%s,"every":%s,"keeper":%s,"minutes":[' "$t" "$EVERY" "$([ $((t - last)) -le $((EVERY * 3)) ] && echo true || echo false)"
+		grep '^[0-9]* [0-9-]* [A-Za-z0-9-]* [A-Za-z0-9-]* [0-9.-]* [0-9.-]* [0-9.-]* [0-9.-]* [0-9]*$' $RUN/log 2>/dev/null | tail -n $n |
+			awk -v from=$((t - n * EVERY)) 'function v(x) { return x == "-" ? "null" : x }
+				$1 >= from { printf "%s[%s,\"%s\",%s,%s,%s,%s,%d]", (k++ ? "," : ""), $1, $4, v($5), v($6), v($7), v($8), $9 }'
+		echo ']}'
+	fi;;
+*) echo "usage: fx-signal run | tick | show [MINUTES] | show hours" >&2; exit 1;;
+esac

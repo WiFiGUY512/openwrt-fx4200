@@ -1,0 +1,29 @@
+--- a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-pcie-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-pcie-phy.yaml
+@@ -29,6 +29,9 @@
+       - qcom,sdm845-qmp-pcie-phy
+       - qcom,sdx55-qmp-pcie-phy
+       - qcom,sdx65-qmp-gen4x2-pcie-phy
++      - qcom,sdx75-qmp-gen3x1-pcie-phy
++      - qcom,sdx75-qmp-gen3x2-pcie-phy
++      - qcom,sdx75-qmp-gen4x2-pcie-phy
+       - qcom,sm8150-qmp-gen3x1-pcie-phy
+       - qcom,sm8150-qmp-gen3x2-pcie-phy
+       - qcom,sm8250-qmp-gen3x1-pcie-phy
+@@ -161,6 +164,7 @@
+               - qcom,sdm845-qhp-pcie-phy
+               - qcom,sdm845-qmp-pcie-phy
+               - qcom,sdx55-qmp-pcie-phy
++              - qcom,sdx75-qmp-gen4x2-pcie-phy
+               - qcom,sm8150-qmp-gen3x1-pcie-phy
+               - qcom,sm8150-qmp-gen3x2-pcie-phy
+               - qcom,sm8250-qmp-gen3x1-pcie-phy
+@@ -192,6 +196,8 @@
+               - qcom,sc8280xp-qmp-gen3x1-pcie-phy
+               - qcom,sc8280xp-qmp-gen3x2-pcie-phy
+               - qcom,sc8280xp-qmp-gen3x4-pcie-phy
++              - qcom,sdx75-qmp-gen3x1-pcie-phy
++              - qcom,sdx75-qmp-gen3x2-pcie-phy
+               - qcom,x1e80100-qmp-gen3x2-pcie-phy
+               - qcom,x1e80100-qmp-gen4x2-pcie-phy
+               - qcom,x1e80100-qmp-gen4x4-pcie-phy

@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Start the QCN9224 radios with Qualcomm's stack (steps the stock Inseego apps did for themselves).
+# Kernel started with fxwifi=open: the open ath12k driver is used instead (fx-wifi-open); Qualcomm's stack cannot load there.
+grep -qw fxwifi=open /proc/cmdline && exec /usr/sbin/fx-wifi-open auto
+mkdir -p /tmp/sysinfo /data /var/run/wpad/hostapd
+/usr/sbin/fx-data
+echo "ap-sdxpinn-qcn9224-V2" > /tmp/sysinfo/board_name
+[ -d /sys/module/ipq_cnss2 ] || /etc/init.d/load_cnss2 start >/dev/null 2>&1
+i=0; while [ $i -lt 20 ] && ! ls /sys/bus/pci/drivers/cnss_pci/0* >/dev/null 2>&1; do sleep 1; i=$((i+1)); done
+if grep -q wifi-device /etc/config/wireless 2>/dev/null; then
+	[ -d /sys/class/net/wifi0 ] || /sbin/wifi.qca config 1 >/dev/null 2>/tmp/fx-wifi-config.log
+else
+	# First start: let Qualcomm's script detect the radios, then give both one network name and a random key
+	# (kept in /etc/fx/wifi-key, readable by root only).
+	touch /etc/config/wireless
+	/sbin/wifi.qca config 1 >/tmp/wireless.new 2>/tmp/fx-wifi-config.log
+	if grep -q wifi-device /tmp/wireless.new; then
+		cp /tmp/wireless.new /etc/config/wireless
+		[ -s /etc/fx/wifi-key ] || { mkdir -p /etc/fx; echo "fx-$(head -c 6 /dev/urandom | hexdump -v -e '/1 "%02x"')" > /etc/fx/wifi-key; chmod 600 /etc/fx/wifi-key; }
+		for r in wifi0 wifi1; do uci -q set wireless.$r.disabled=0; done
+		uci -q set wireless.wifi1.htmode=HT40; uci -q set wireless.wifi1.channel=36      # 5 GHz: 40 MHz (first-start default; widen it in /etc/config/wireless)
+		uci -q set wireless.wifi0.channel=6                                                    # 2.4 GHz: the channel tuned on the bench
+		for v in $(uci show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+			uci set wireless.$v.ssid='FX4200-OpenWrt'; uci set wireless.$v.encryption='psk2+ccmp'
+			uci set wireless.$v.key="$(cat /etc/fx/wifi-key)"; uci set wireless.$v.disabled=0
+			# WPA3 beside WPA2: Wi-Fi 7 clients only link as Wi-Fi 7 with WPA3 (WPA2 alone: Wi-Fi 6 rates).
+			uci set wireless.$v.sae=1; uci add_list wireless.$v.sae_password="$(cat /etc/fx/wifi-key)"
+			uci set wireless.$v.ieee80211w=1; uci set wireless.$v.sae_pwe=2
+		done
+		uci commit wireless
+	fi
+fi
+pidof hostapd >/dev/null || hostapd -g /var/run/wpad/hostapd/global -B -P /var/run/wpad/hostapd-global.pid -f /tmp/hostapd.txt
+[ "$1" = "noup" ] && exit 0
+/sbin/wifi.qca up >/tmp/fx-wifi-up.log 2>&1
+i=0; while [ $i -lt 30 ] && [ ! -d /sys/class/net/ath0 ]; do sleep 1; i=$((i+1)); done
+/usr/sbin/fx-wifi-bridge

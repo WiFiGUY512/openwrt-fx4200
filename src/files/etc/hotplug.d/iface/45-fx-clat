@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# When the cellular connection comes up with IPv6 only (T-Mobile), start the IPv4-over-IPv6 translation (fx-clat) and
+# give the router an IPv4 way out through it; take both away when the connection goes. Where the carrier or the modem
+# gives an IPv4 address itself, nothing is done. What it did, or why it could not, is logged (logread | grep fx-clat).
+# Table: which interfaces this looks after.
+# Every interface of the cellular kind (proto qrtr), whatever it is called; FXCLAT_IFS names them instead (tests).
+if [ -n "$FXCLAT_IFS" ]; then
+	case " $FXCLAT_IFS " in *" $INTERFACE "*) ;; *) exit 0;; esac
+else
+	[ "$(uci -q get network.$INTERFACE.proto)" = qrtr ] || exit 0
+fi
+SET=${FXCLAT_SETTINGS:-/var/run/fx-cell/$INTERFACE/settings}
+log() { logger -t fx-clat "$1"; echo "$1" > /var/run/fx-clat.hotplug; }
+
+# The first 64 bits of an IPv6 address, written out in full, as "a:b:c:d".
+net64() { echo "$1" | awk '{ n = split($1, h, "::"); l = split(h[1], a, ":"); r = (n > 1) ? split(h[2], b, ":") : 0
+	for (i = 1; i <= 8; i++) x[i] = "0"; for (i = 1; i <= l; i++) x[i] = a[i]; for (i = 1; i <= r; i++) x[8 - r + i] = b[i]
+	print x[1] ":" x[2] ":" x[3] ":" x[4] }'; }
+
+case "$ACTION" in
+ifup)
+	[ -s "$SET" ] || exit 0
+	ADDR=; ADDR6=; DNS61=; . "$SET"
+	[ -n "$ADDR" ] && { /usr/sbin/fx-clat status >/dev/null 2>&1 && /usr/sbin/fx-clat down >/dev/null; log "not needed: the connection has an IPv4 address of its own ($ADDR)"; exit 0; }
+	[ -n "$ADDR6" ] || exit 0
+	# The carrier's translator prefix: its DNS answers ipv4only.arpa with 192.0.0.170 inside that prefix (RFC 7050).
+	plat=; how="asked the carrier's DNS"
+	[ -n "$DNS61" ] && a=$(nslookup -type=AAAA ipv4only.arpa "$DNS61" 2>/dev/null | sed -n 's/^Address[^:]*: *\([0-9a-fA-F:]*:[cC]000:[aA][aAbB]\)$/\1/p' | head -1)
+	if [ -n "$a" ]; then plat=${a%:*:*}; case "$plat" in *:) plat="$plat:";; *) plat="$plat::";; esac; plat="$plat/96"
+	else plat=64:ff9b::/96; how="the carrier's DNS did not say, so the well-known one is used"; fi
+	clat6="$(net64 "$ADDR6"):c1a7:0:0:1"
+	out=$(/usr/sbin/fx-clat up "$DEVICE" "$clat6" "$plat" 2>&1) || { log "IPv6 only, and no IPv4: ${out#fx-clat: }"; exit 0; }
+	m=$(uci -q get network.$INTERFACE.metric)
+	ip route replace default via 192.0.0.1 dev clat0 metric ${m:-0} || { log "IPv6 only; the translation is up but the IPv4 route could not be set"; exit 0; }
+	log "IPv6 only: IPv4 now goes through the translation (prefix $plat: $how)";;
+ifdown)
+	/usr/sbin/fx-clat status >/dev/null 2>&1 || exit 0
+	/usr/sbin/fx-clat down >/dev/null; log "stopped: the cellular connection went down";;
+esac

@@ -1,0 +1,54 @@
+--- a/drivers/net/ipa/gsi.h
++++ b/drivers/net/ipa/gsi.h
+@@ -14,7 +14,7 @@
+ #include "ipa_version.h"
+ 
+ /* Maximum number of channels and event rings supported by the driver */
+-#define GSI_CHANNEL_COUNT_MAX	28
++#define GSI_CHANNEL_COUNT_MAX	36
+ #define GSI_EVT_RING_COUNT_MAX	28
+ 
+ /* Maximum TLV FIFO size for a channel; 64 here is arbitrary (and high) */
+--- a/drivers/net/ipa/ipa_endpoint.h
++++ b/drivers/net/ipa/ipa_endpoint.h
+@@ -38,7 +38,7 @@
+ 	IPA_ENDPOINT_COUNT,	/* Number of names (not an index) */
+ };
+ 
+-#define IPA_ENDPOINT_MAX		36	/* Max supported by driver */
++#define IPA_ENDPOINT_MAX		50	/* Max supported by driver */
+ 
+ /**
+  * struct ipa_endpoint_tx - Endpoint configuration for TX endpoints
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -699,8 +699,7 @@
+ 	BUILD_BUG_ON(!GSI_CHANNEL_COUNT_MAX);
+ 	BUILD_BUG_ON(!GSI_EVT_RING_COUNT_MAX);
+ 
+-	/* GSI hardware design limits */
+-	BUILD_BUG_ON(GSI_CHANNEL_COUNT_MAX > 32);
++	/* GSI hardware design limit; the event ring masks are one word */
+ 	BUILD_BUG_ON(GSI_EVT_RING_COUNT_MAX > 31);
+ 
+ 	/* The number of TREs in a transaction is limited by the channel's
+--- a/drivers/net/ipa/ipa_endpoint.c
++++ b/drivers/net/ipa/ipa_endpoint.c
+@@ -2141,7 +2141,7 @@
+ 		      const struct ipa_gsi_endpoint_data *data)
+ {
+ 	enum ipa_endpoint_name name;
+-	u32 filtered;
++	u64 filtered;
+ 
+ 	BUILD_BUG_ON(!IPA_REPLENISH_BATCH);
+ 
+@@ -2171,7 +2171,7 @@
+ 		ipa_endpoint_init_one(ipa, name, data);
+ 
+ 		if (data->endpoint.filter_support)
+-			filtered |= BIT(data->endpoint_id);
++			filtered |= BIT_ULL(data->endpoint_id);
+ 		if (data->ee_id == GSI_EE_MODEM && data->toward_ipa)
+ 			ipa->modem_tx_count++;
+ 	}

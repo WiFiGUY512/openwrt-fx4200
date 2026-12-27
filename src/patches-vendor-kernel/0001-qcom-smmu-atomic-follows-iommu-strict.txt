@@ -1,0 +1,11 @@
+Qualcomm's arm-smmu (drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c, qcom_def_domain_type) answers IOMMU_DOMAIN_DMA
+for every device whose device-tree group says qcom,iommu-dma = "atomic". That pins the strict mode: each
+dma_unmap flushes the whole IOTLB (arm_smmu_iotlb_sync -> flush_iotlb_all), and "iommu.strict=0" is ignored
+(a change by sysfs is refused too: "Device cannot be in Translated domain").
+
+The Wi-Fi chip (PCI 17cb:1109, group cnss_pci_iommu_group) is such a device. With the open ath12k driver, which
+maps and unmaps every packet, one core sat in that flush and Wi-Fi topped out near 130 Mbps in both directions
+(measured 2026-12-24; sysrq-l samples: ath12k_dp_service_srng -> dma_unmap_page -> arm_smmu_iotlb_sync).
+
+Change: answer 0 ("use the system default") for "atomic". With iommu.strict=0 on the kernel command line the
+default is the flush-queue domain (unmaps are batched); without it nothing changes.

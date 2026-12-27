@@ -1,0 +1,28 @@
+Subject: [PATCH 3/26] dt-bindings: PCI: qcom,pcie-sa8775p: Add SDX75
+
+The PCIe controllers of the SDX75 take the same clocks, interrupts and
+resets as those of the SA8775P. Add a compatible for the SDX75 to that
+binding.
+
+There is no fallback to the SA8775P compatible: the driver has to
+handle the two differently.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/pci/qcom,pcie-sa8775p.yaml b/Documentation/devicetree/bindings/pci/qcom,pcie-sa8775p.yaml
+--- a/Documentation/devicetree/bindings/pci/qcom,pcie-sa8775p.yaml
++++ b/Documentation/devicetree/bindings/pci/qcom,pcie-sa8775p.yaml
+@@ -17,7 +17,9 @@
+ properties:
+   compatible:
+     oneOf:
+-      - const: qcom,pcie-sa8775p
++      - enum:
++          - qcom,pcie-sa8775p
++          - qcom,pcie-sdx75
+       - items:
+           - enum:
+               - qcom,pcie-qcs8300

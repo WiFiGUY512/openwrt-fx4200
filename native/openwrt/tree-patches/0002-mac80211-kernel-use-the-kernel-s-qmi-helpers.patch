@@ -1,0 +1,169 @@
+Subject: [PATCH] mac80211, kernel: use the kernel's QMI helpers for ath10k/ath11k/ath12k
+
+The mac80211 package builds its own copy of the Qualcomm QMI helpers
+(kmod-qcom-qmi-helpers, from backports). A target whose kernel has a
+driver that selects QCOM_QMI_HELPERS itself, such as the IPA driver of
+the Qualcomm modem platforms, then has the helpers twice and the Wi-Fi
+drivers cannot be loaded.
+
+Give the kernel option a prompt, package the kernel's helpers as
+kmod-qcom-qmi-helpers and drop the copy from backports, the way QRTR and
+MHI are handled since "backports: drop QRTR and MHI".
+
+---
+Build-tested on the draft qualcommmdm target only. To look at before sending: the encoder of backports is
+newer than the one of Linux 6.18 (it converts to little endian); big endian targets with an ath11k or
+ath12k card would lose that until the kernel has it too, unless that change is backported with this.
+
+diff --git a/package/kernel/linux/modules/other.mk b/package/kernel/linux/modules/other.mk
+index d9c714114..c5b9d1319 100644
+--- a/package/kernel/linux/modules/other.mk
++++ b/package/kernel/linux/modules/other.mk
+@@ -1282,6 +1282,23 @@ endef
+ $(eval $(call KernelPackage,i6300esb-wdt))
+ 
+ 
++define KernelPackage/qcom-qmi-helpers
++  SUBMENU:=$(OTHER_MENU)
++  TITLE:=Qualcomm QMI helpers
++  HIDDEN:=1
++  DEPENDS:=+kmod-qrtr
++  KCONFIG:=CONFIG_QCOM_QMI_HELPERS
++  FILES:=$(LINUX_DIR)/drivers/soc/qcom/qmi_helpers.ko
++  AUTOLOAD:=$(call AutoProbe,qmi_helpers)
++endef
++
++define KernelPackage/qcom-qmi-helpers/description
++  Kernel module with the helpers for the Qualcomm QMI protocol, which
++  drivers use to talk to services on another processor over QRTR.
++endef
++
++$(eval $(call KernelPackage,qcom-qmi-helpers))
++
+ define KernelPackage/mhi-bus
+   SUBMENU:=$(OTHER_MENU)
+   TITLE:=MHI bus
+diff --git a/package/kernel/mac80211/ath.mk b/package/kernel/mac80211/ath.mk
+index 11adc571f..4d26959b4 100644
+--- a/package/kernel/mac80211/ath.mk
++++ b/package/kernel/mac80211/ath.mk
+@@ -1,6 +1,6 @@
+ PKG_DRIVERS += \
+ 	ath ath5k ath6kl ath6kl-sdio ath6kl-usb ath9k ath9k-common ath9k-htc ath10k ath10k-smallbuffers \
+-	ath11k ath11k-ahb ath11k-pci ath12k carl9170 owl-loader ar5523 wil6210 qcom-qmi-helpers
++	ath11k ath11k-ahb ath11k-pci ath12k carl9170 owl-loader ar5523 wil6210
+ 
+ PKG_CONFIG_DEPENDS += \
+ 	CONFIG_PACKAGE_ATH_DEBUG \
+@@ -40,7 +40,6 @@ ifdef CONFIG_PACKAGE_MAC80211_TRACING
+ 	WIL6210_TRACING
+ endif
+ 
+-config-$(call config_package,qcom-qmi-helpers) += QCOM_QMI_HELPERS
+ config-$(call config_package,ath,regular smallbuffers) += ATH_CARDS ATH_COMMON
+ config-$(CONFIG_PACKAGE_ATH_DEBUG) += ATH_DEBUG ATH10K_DEBUG ATH11K_DEBUG ATH12K_DEBUG ATH9K_STATION_STATISTICS
+ config-$(CONFIG_PACKAGE_ATH_DFS) += ATH9K_DFS_CERTIFIED ATH10K_DFS_CERTIFIED
+@@ -131,14 +130,6 @@ define KernelPackage/ath/config
+   endif
+ endef
+ 
+-define KernelPackage/qcom-qmi-helpers
+-  $(call KernelPackage/mac80211/Default)
+-  TITLE:=Qualcomm QMI backports helpers
+-  HIDDEN:=1
+-  FILES:=$(PKG_BUILD_DIR)/drivers/soc/qcom/qmi_helpers.ko
+-  AUTOLOAD:=$(call AutoProbe,qmi_helpers)
+-endef
+-
+ define KernelPackage/ath
+   $(call KernelPackage/mac80211/Default)
+   TITLE:=Atheros common driver part
+diff --git a/package/kernel/mac80211/patches/build/101-backports-drop-QMI-helpers.patch b/package/kernel/mac80211/patches/build/101-backports-drop-QMI-helpers.patch
+new file mode 100644
+index 000000000..7f46ba290
+--- /dev/null
++++ b/package/kernel/mac80211/patches/build/101-backports-drop-QMI-helpers.patch
+@@ -0,0 +1,44 @@
++Subject: [PATCH] backports: drop the QMI helpers
++
++Backports include the Qualcomm QMI helpers because ath10k, ath11k and
++ath12k require them. A kernel that has a driver of its own that selects
++QCOM_QMI_HELPERS (the IPA driver, the sysmon or PDR code of the Qualcomm
++remoteprocs) then has the helpers twice, and the copy from backports
++cannot be loaded.
++
++Drop them from backports and use the ones the OpenWrt kernel provides,
++as was done for QRTR and MHI. The header stays: the drivers of this
++backports version use service ID constants that older kernels do not
++have yet, and the structures in it are the same.
++
++---
++--- a/Kconfig.sources
+++++ b/Kconfig.sources
++@@ -4,7 +4,6 @@
++ # these are copied from the kernel
++ source "$BACKPORT_DIR/net/wireless/Kconfig"
++ source "$BACKPORT_DIR/net/mac80211/Kconfig"
++-source "$BACKPORT_DIR/drivers/soc/qcom/Kconfig"
++ source "$BACKPORT_DIR/drivers/net/wireless/Kconfig"
++ source "$BACKPORT_DIR/drivers/net/usb/Kconfig"
++ 
++--- a/Makefile.kernel
+++++ b/Makefile.kernel
++@@ -43,7 +43,6 @@
++ 
++ obj-$(CPTCFG_CFG80211) += net/wireless/
++ obj-$(CPTCFG_MAC80211) += net/mac80211/
++-obj-$(CPTCFG_QCOM_QMI_HELPERS) += drivers/soc/qcom/
++ obj-$(CPTCFG_WLAN) += drivers/net/wireless/
++ obj-$(CPTCFG_USB_NET_RNDIS_WLAN) += drivers/net/usb/
++ 
++--- a/local-symbols
+++++ b/local-symbols
++@@ -68,7 +68,6 @@
++ QCOM_PDR_MSG=
++ QCOM_PMIC_PDCHARGER_ULOG=
++ QCOM_PMIC_GLINK=
++-QCOM_QMI_HELPERS=
++ QCOM_RAMP_CTRL=
++ QCOM_RMTFS_MEM=
++ QCOM_RPM_MASTER_STATS=
+diff --git a/target/linux/generic/config-6.18 b/target/linux/generic/config-6.18
+index 2293a0e80..97c8c7674 100644
+--- a/target/linux/generic/config-6.18
++++ b/target/linux/generic/config-6.18
+@@ -5384,6 +5384,7 @@ CONFIG_PWRSEQ_SIMPLE=y
+ # CONFIG_QCOM_PMIC_PDCHARGER_ULOG is not set
+ # CONFIG_QCOM_Q6V5_WCSS_SEC is not set
+ # CONFIG_QCOM_QDF2400_ERRATUM_0065 is not set
++# CONFIG_QCOM_QMI_HELPERS is not set
+ # CONFIG_QCOM_SPMI_ADC5 is not set
+ # CONFIG_QCOM_SPMI_ADC_TM5 is not set
+ # CONFIG_QCOM_SPMI_IADC is not set
+diff --git a/target/linux/generic/hack-6.18/262-soc-qcom-qmi-helpers-unhide.patch b/target/linux/generic/hack-6.18/262-soc-qcom-qmi-helpers-unhide.patch
+new file mode 100644
+index 000000000..8449128b6
+--- /dev/null
++++ b/target/linux/generic/hack-6.18/262-soc-qcom-qmi-helpers-unhide.patch
+@@ -0,0 +1,21 @@
++Subject: [PATCH] soc: qcom: add tristate string for the QMI helpers
++
++This makes it possible to select CONFIG_QCOM_QMI_HELPERS directly. We
++need this to be able to build the helpers as a module of their own and
++make use of them from backports and from in-kernel drivers alike.
++
++---
++ drivers/soc/qcom/Kconfig | 2 +-
++ 1 file changed, 1 insertion(+), 1 deletion(-)
++
++--- a/drivers/soc/qcom/Kconfig
+++++ b/drivers/soc/qcom/Kconfig
++@@ -124,7 +124,7 @@ config QCOM_PMIC_GLINK
++ 	  platforms.
++ 
++ config QCOM_QMI_HELPERS
++-	tristate
+++	tristate "Qualcomm QMI helpers"
++ 	depends on NET
++ 
++ config QCOM_RAMP_CTRL

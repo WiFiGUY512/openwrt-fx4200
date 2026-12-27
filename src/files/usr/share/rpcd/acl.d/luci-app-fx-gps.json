@@ -1,0 +1,18 @@
+{
+	"luci-app-fx-gps": {
+		"description": "See what the modem's GPS receiver hears, where it puts the router and what time it gives",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-gps look": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-gps listen": [ "exec" ],
+				"/usr/sbin/fx-gps long": [ "exec" ],
+				"/usr/sbin/fx-gps stop": [ "exec" ],
+				"/usr/sbin/fx-gps nmea *": [ "exec" ]
+			}
+		}
+	}
+}

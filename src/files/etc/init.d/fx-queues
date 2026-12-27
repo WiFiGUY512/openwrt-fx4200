@@ -1,0 +1,24 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Fair queues on the ports that came up before /etc/sysctl.d was read. This kernel's built-in default queue type is
+# pfifo_fast, and a device takes the default at the moment it first comes up: preinit brings the first LAN port up
+# for failsafe long before S11sysctl sets net.core.default_qdisc, so that port kept the old type until the next
+# start, every start. Devices that come up later (the cellular one, the uplink) take the new default by themselves.
+START=12
+start() {
+	local want d
+	command -v tc >/dev/null || return 0
+	want=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+	[ -n "$want" ] && [ "$want" != pfifo_fast ] || return 0
+	for d in /sys/class/net/*; do
+		d=${d##*/}
+		tc qdisc show dev "$d" 2>/dev/null | grep -q pfifo_fast || continue
+		if tc qdisc show dev "$d" | grep -q '^qdisc mq '; then
+			tc qdisc replace dev "$d" root mq          # mq makes its queues anew, with the default type
+		else
+			tc qdisc replace dev "$d" root "$want"
+		fi
+		logger -t fx-queues "$d: queue type was pfifo_fast, now $want"
+	done
+}

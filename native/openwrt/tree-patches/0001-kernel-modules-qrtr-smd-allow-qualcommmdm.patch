@@ -1,0 +1,18 @@
+Subject: [PATCH] kernel: modules: allow kmod-qrtr-smd on qualcommmdm
+
+The modem of the Qualcomm SDX platforms talks QRTR over GLINK/SMD, the
+same way the Wi-Fi processor of the IPQ platforms does. Let the
+qualcommmdm target select the package.
+
+---
+--- a/package/kernel/linux/modules/netsupport.mk
++++ b/package/kernel/linux/modules/netsupport.mk
+@@ -1702,7 +1702,7 @@ $(eval $(call KernelPackage,qrtr-tun))
+ define KernelPackage/qrtr-smd
+   SUBMENU:=$(NETWORK_SUPPORT_MENU)
+   TITLE:=SMD IPC Router channels
+-  DEPENDS:=+kmod-qrtr @(TARGET_qualcommax||TARGET_qualcommbe)
++  DEPENDS:=+kmod-qrtr @(TARGET_qualcommax||TARGET_qualcommbe||TARGET_qualcommmdm)
+   KCONFIG:=CONFIG_QRTR_SMD
+   FILES:= $(LINUX_DIR)/net/qrtr/qrtr-smd.ko
+   AUTOLOAD:=$(call AutoProbe,qrtr-smd)

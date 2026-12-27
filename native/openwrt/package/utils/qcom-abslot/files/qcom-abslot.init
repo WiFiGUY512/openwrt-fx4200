@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Christopher Griffin
+
+# Last step of the start: this system came up, so the boot loader may keep the
+# slot it was started from. Until this has run, a slot under trial boot counts
+# as failed and the boot loader goes back to the other one after a few tries.
+
+START=99
+
+boot() {
+	local out
+
+	# A system running from memory (initramfs, used to try a kernel) proves
+	# nothing about the slot's own root file system: leave the record alone,
+	# so the boot loader still goes back by itself.
+	grep -q '^ubi[0-9]*[:_][^ ]* / ubifs ' /proc/mounts || return 0
+
+	# Confirming is switched on by hand, with the same file that makes an
+	# upgrade go to the other slot. Without it this system stays a trial, the
+	# set that was confirmed before (the vendor's system on a fresh unit)
+	# stays the one the boot loader returns to, and nothing here writes flash.
+	[ -e /etc/qcom-abslot-ab ] || return 0
+
+	out="$(qcom-abslot confirm 2>&1)" || {
+		logger -t qcom-abslot -p daemon.err "slot not confirmed: $out"
+		return 0
+	}
+	[ "$out" = "nothing to change" ] || \
+		logger -t qcom-abslot "slot $(qcom-abslot running) confirmed"
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Qualcomm's slot tool from the stock firmware, with its own libraries.
+[ -e /dev/block/bootdevice/by-name/recoveryinfo ] || /usr/sbin/fx-byname
+# abctl drops to user "system" (1000) and group "disk" (6) when those exist, so the slot-state
+# partition must be open to them (stock does the same).
+n=$(grep -w '"recoveryinfo"' /proc/mtd | sed 's/^mtd//; s/:.*//')
+[ -n "$n" ] && { chown 1000:6 /dev/mtd$n /dev/mtd${n}ro 2>/dev/null; chmod 660 /dev/mtd$n /dev/mtd${n}ro 2>/dev/null; }
+LD_LIBRARY_PATH=/opt/fx/lib exec /opt/fx/bin/abctl "$@"

@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# The trial recorder (see /usr/sbin/fx-trial). Runs only while armed.
+START=99
+USE_PROCD=1
+start_service() {
+	[ -e /etc/fx/trial-armed ] || return 0
+	procd_open_instance
+	procd_set_param command /usr/sbin/fx-trial run
+	procd_set_param respawn 3600 30 5
+	procd_close_instance
+}

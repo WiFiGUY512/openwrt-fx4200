@@ -1,0 +1,13 @@
+--- a/Documentation/devicetree/bindings/pci/qcom,pcie-sa8775p.yaml
++++ b/Documentation/devicetree/bindings/pci/qcom,pcie-sa8775p.yaml
+@@ -17,7 +17,9 @@
+ properties:
+   compatible:
+     oneOf:
+-      - const: qcom,pcie-sa8775p
++      - enum:
++          - qcom,pcie-sa8775p
++          - qcom,pcie-sdx75
+       - items:
+           - enum:
+               - qcom,pcie-qcs8300

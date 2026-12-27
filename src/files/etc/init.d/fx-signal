@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# The keeper of the cellular signal's history (see /usr/sbin/fx-signal): one reading a minute.
+START=97
+STOP=05
+USE_PROCD=1
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/sbin/fx-signal run
+	procd_set_param respawn 3600 30 0
+	procd_close_instance
+}

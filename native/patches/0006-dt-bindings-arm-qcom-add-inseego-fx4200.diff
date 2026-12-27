@@ -1,0 +1,10 @@
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -838,6 +838,7 @@
+ 
+       - items:
+           - enum:
++              - inseego,fx4200
+               - qcom,sdx75-idp
+           - const: qcom,sdx75
+ 

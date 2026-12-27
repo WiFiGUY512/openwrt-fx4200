@@ -1,0 +1,19 @@
+Subject: [PATCH 26/26] dt-bindings: arm: qcom: Add Inseego Wavemaker FX4200
+
+The Inseego Wavemaker FX4200 is a 5G router based on the Qualcomm SDX72,
+which is the same design as the SDX75.
+
+---
+ 1 file changed, 1 insertion(+), 0 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -838,6 +838,7 @@
+ 
+       - items:
+           - enum:
++              - inseego,fx4200
+               - qcom,sdx75-idp
+           - const: qcom,sdx75
+ 

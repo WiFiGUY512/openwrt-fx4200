@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-led <SIGNAL|WIFI|BAT> <color 0-7> [on_ms off_ms]  : front lights via the board microcontroller
+exec 3<>/dev/ttyHS0 || exit 1
+stty -F /dev/ttyHS0 115200 raw -echo
+printf 'AT+LED%s=%s,%s,%s\r\n' "$1" "$2" "${3:-0}" "${4:-0}" >&3
+( cat <&3 >/dev/null & p=$!; sleep 1; kill $p ) 2>/dev/null
+exec 3>&-

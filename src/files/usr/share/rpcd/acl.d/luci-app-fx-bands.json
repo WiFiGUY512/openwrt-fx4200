@@ -1,0 +1,15 @@
+{
+	"luci-app-fx-bands": {
+		"description": "See which cellular bands the modem may use, and change them",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-band show": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-band start *": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,380 @@
+--- a/drivers/phy/qualcomm/phy-qcom-sgmii-eth.c
++++ b/drivers/phy/qualcomm/phy-qcom-sgmii-eth.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/ethtool.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -14,7 +15,9 @@
+ 
+ #include "phy-qcom-qmp-pcs-sgmii.h"
+ #include "phy-qcom-qmp-qserdes-com-v5.h"
++#include "phy-qcom-qmp-qserdes-com-v6.h"
+ #include "phy-qcom-qmp-qserdes-txrx-v5.h"
++#include "phy-qcom-qmp-qserdes-txrx-v6.h"
+ 
+ #define QSERDES_QMP_PLL					0x0
+ #define QSERDES_RX					0x600
+@@ -33,7 +36,20 @@
+ 
+ #define QCOM_SGMII_NUM_SUPPLIES		ARRAY_SIZE(qcom_dwmac_sgmii_phy_vregs)
+ 
++/* RX, TX, MAC RX and MAC TX clocks, inputs of the clock controller */
++#define QCOM_SGMII_NUM_CLKS		4
++#define QCOM_SGMII_CLK_RATE		125000000
++
++struct qcom_dwmac_sgmii_phy_cfg {
++	void (*init_1g)(struct regmap *regmap);
++	void (*init_2p5g)(struct regmap *regmap);
++	unsigned int c_ready_status;
++	unsigned int cmn_status;
++	bool has_clk_outputs;
++};
++
+ struct qcom_dwmac_sgmii_phy_data {
++	const struct qcom_dwmac_sgmii_phy_cfg *cfg;
+ 	struct regulator_bulk_data *vregs;
+ 	struct regmap *regmap;
+ 	struct clk *refclk;
+@@ -216,6 +232,214 @@
+ 	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_PHY_START, 0x01);
+ }
+ 
++static void qcom_dwmac_sgmii_phy_sdx75_init_1g(struct regmap *regmap)
++{
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SW_RESET, 0x01);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_POWER_DOWN_CONTROL, 0x01);
++
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BG_TIMER, 0x0e);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_BIAS_EN_CLK_BUFLR_EN, 0x07);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CLK_ENABLE1, 0x0f);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_IVCO, 0x1f);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CP_CTRL_MODE0, 0x08);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_RCTRL_MODE0, 0x16);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x36);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE0, 0x1f);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_INTEGLOOP_GAIN1_MODE0, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_EN, 0x03);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_SYSCLK_EN_SEL, 0x1a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_LOCK_CMP1_MODE0, 0x0a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x1a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DEC_START_MODE0, 0x82);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DIV_FRAC_START1_MODE0, 0x55);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DIV_FRAC_START2_MODE0, 0x55);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DIV_FRAC_START3_MODE0, 0x03);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_VCO_TUNE1_MODE0, 0x84);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_VCO_TUNE2_MODE0, 0x01);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_VCO_TUNE_INITVAL2, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_HSCLK_SEL_1, 0x04);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_HSCLK_HS_SWITCH_SEL_1, 0x04);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_CORE_CLK_DIV_MODE0, 0x0a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CORE_CLK_EN, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CMN_CONFIG_1, 0x16);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE1_MODE0, 0xb9);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE2_MODE0, 0x1e);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BIN_VCOCAL_HSCLK_SEL_1, 0x11);
++
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_CLKBUF_ENABLE, 0x0d);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_TX_BAND, 0x05);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_SLEW_CNTL, 0x0a);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_RES_CODE_LANE_OFFSET_TX, 0x09);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_RES_CODE_LANE_OFFSET_RX, 0x09);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_1, 0xf5);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_2, 0x02);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_3, 0x3f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_4, 0x3f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_5, 0x5f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_RCV_DETECT_LVL_2, 0x12);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_TRAN_DRVR_EMP_EN, 0x0f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_TX_EMP_POST1_LVL, 0x2b);
++
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FO_GAIN, 0x0d);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SO_GAIN, 0x03);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FASTLOCK_FO_GAIN, 0x0a);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SO_SATURATION_AND_ENABLE, 0x7f);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FASTLOCK_COUNT_LOW, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FASTLOCK_COUNT_HIGH, 0x01);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_PI_CONTROLS, 0x81);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_PI_CTRL2, 0x81);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SB2_THRESH1, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SB2_THRESH2, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_TERM_BW, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_VGA_CAL_CNTRL2, 0x08);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_GM_CAL, 0x0f);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL1, 0x04);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL2, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL3, 0x4a);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL4, 0x5a);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_IDAC_TSETTLE_LOW, 0x80);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_IDAC_TSETTLE_HIGH, 0x01);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_IDAC_MEASURE_TIME, 0x20);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1, 0x17);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_OFFSET_ADAPTOR_CNTRL2, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_CNTRL, 0x0f);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_DEGLITCH_CNTRL, 0x1e);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_BAND, 0x05);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_LOW, 0x18);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH2, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH3, 0x0c);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH4, 0xb8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_LOW, 0xe0);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH2, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH3, 0x09);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH4, 0xb1);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_DCC_CTRL1, 0x0c);
++
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_LINE_RESET_TIME, 0x0c);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_SMALL_AMP_DRV_LVL, 0x03);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_LARGE_AMP_DRV_LVL, 0x1a);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_LARGE_AMP_POST_EMP_LVL, 0x0b);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_SMALL_AMP_POST_EMP_LVL, 0x00);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_MID_TERM_CTRL1, 0x83);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_MID_TERM_CTRL2, 0x08);
++
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_CAL_CTRL1, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_CAL_CTRL2_AND_CDR_LOCK_EDGE, 0x00);
++
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SGMII_MISC_CTRL7, 0x00);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SGMII_MISC_CTRL8, 0x0c);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_RETIME_BUFFER_EN, 0x01);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SW_RESET, 0x00);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_PHY_START, 0x01);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_PHY_START, 0x01);
++}
++
++static void qcom_dwmac_sgmii_phy_sdx75_init_2p5g(struct regmap *regmap)
++{
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SW_RESET, 0x01);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_POWER_DOWN_CONTROL, 0x01);
++
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BG_TIMER, 0x0e);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_BIAS_EN_CLK_BUFLR_EN, 0x07);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CLK_ENABLE1, 0x0f);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_IVCO, 0x1f);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CP_CTRL_MODE0, 0x08);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_RCTRL_MODE0, 0x16);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x36);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE0, 0x1f);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_INTEGLOOP_GAIN1_MODE0, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_EN, 0x03);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_SYSCLK_EN_SEL, 0x1a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_LOCK_CMP1_MODE0, 0x1a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x41);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DEC_START_MODE0, 0x7a);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DIV_FRAC_START1_MODE0, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DIV_FRAC_START2_MODE0, 0x20);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_DIV_FRAC_START3_MODE0, 0x01);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_VCO_TUNE1_MODE0, 0x01);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_VCO_TUNE2_MODE0, 0x02);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_VCO_TUNE_INITVAL2, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_HSCLK_SEL_1, 0x03);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_HSCLK_HS_SWITCH_SEL_1, 0x03);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_PLL_CORE_CLK_DIV_MODE0, 0x05);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CORE_CLK_EN, 0x00);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_CMN_CONFIG_1, 0x16);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE1_MODE0, 0xcd);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE2_MODE0, 0x1c);
++	regmap_write(regmap, QSERDES_QMP_PLL + QSERDES_V6_COM_BIN_VCOCAL_HSCLK_SEL_1, 0x11);
++
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_CLKBUF_ENABLE, 0x0d);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_TX_BAND, 0x04);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_SLEW_CNTL, 0x0a);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_RES_CODE_LANE_OFFSET_TX, 0x09);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_RES_CODE_LANE_OFFSET_RX, 0x09);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_1, 0xf5);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_2, 0x02);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_3, 0x3f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_4, 0x3f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_LANE_MODE_5, 0x5f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_RCV_DETECT_LVL_2, 0x12);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_TRAN_DRVR_EMP_EN, 0x0f);
++	regmap_write(regmap, QSERDES_TX + QSERDES_V6_TX_TX_EMP_POST1_LVL, 0x2b);
++
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FO_GAIN, 0x0d);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SO_GAIN, 0x03);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FASTLOCK_FO_GAIN, 0x0a);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SO_SATURATION_AND_ENABLE, 0x7f);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FASTLOCK_COUNT_LOW, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_FASTLOCK_COUNT_HIGH, 0x01);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_PI_CONTROLS, 0x81);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_PI_CTRL2, 0x81);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SB2_THRESH1, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_UCDR_SB2_THRESH2, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_TERM_BW, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_VGA_CAL_CNTRL2, 0x08);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_GM_CAL, 0x0f);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL1, 0x04);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL2, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL3, 0x4a);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQU_ADAPTOR_CNTRL4, 0x5a);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_IDAC_TSETTLE_LOW, 0x80);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_IDAC_TSETTLE_HIGH, 0x01);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_IDAC_MEASURE_TIME, 0x20);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1, 0x17);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_OFFSET_ADAPTOR_CNTRL2, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_CNTRL, 0x0f);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_DEGLITCH_CNTRL, 0x1e);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_BAND, 0x18);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_LOW, 0x18);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH2, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH3, 0x0c);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_00_HIGH4, 0xb8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_LOW, 0xe0);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH2, 0xc8);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH3, 0x09);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_RX_MODE_01_HIGH4, 0xb1);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_DCC_CTRL1, 0x0c);
++
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_LINE_RESET_TIME, 0x0c);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_SMALL_AMP_DRV_LVL, 0x03);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_LARGE_AMP_DRV_LVL, 0x1a);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_LARGE_AMP_POST_EMP_LVL, 0x0b);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_SMALL_AMP_POST_EMP_LVL, 0x00);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_MID_TERM_CTRL1, 0x83);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_TX_MID_TERM_CTRL2, 0x08);
++
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_CAL_CTRL1, 0x00);
++	regmap_write(regmap, QSERDES_RX + QSERDES_V6_RX_SIGDET_CAL_CTRL2_AND_CDR_LOCK_EDGE, 0x00);
++
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SGMII_MISC_CTRL7, 0x00);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SGMII_MISC_CTRL8, 0x8c);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_RETIME_BUFFER_EN, 0x01);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_SW_RESET, 0x00);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_PHY_START, 0x01);
++	regmap_write(regmap, QSERDES_PCS + QPHY_PCS_PHY_START, 0x01);
++}
++
+ static inline int
+ qcom_dwmac_sgmii_phy_poll_status(struct regmap *regmap, unsigned int reg,
+ 				 unsigned int bit)
+@@ -235,15 +459,15 @@
+ 	case SPEED_10:
+ 	case SPEED_100:
+ 	case SPEED_1000:
+-		qcom_dwmac_sgmii_phy_init_1g(data->regmap);
++		data->cfg->init_1g(data->regmap);
+ 		break;
+ 	case SPEED_2500:
+-		qcom_dwmac_sgmii_phy_init_2p5g(data->regmap);
++		data->cfg->init_2p5g(data->regmap);
+ 		break;
+ 	}
+ 
+ 	if (qcom_dwmac_sgmii_phy_poll_status(data->regmap,
+-					     QSERDES_QMP_PLL + QSERDES_V5_COM_C_READY_STATUS,
++					     QSERDES_QMP_PLL + data->cfg->c_ready_status,
+ 					     QSERDES_COM_C_READY)) {
+ 		dev_err(dev, "QSERDES_COM_C_READY_STATUS timed-out");
+ 		return -ETIMEDOUT;
+@@ -264,7 +488,7 @@
+ 	}
+ 
+ 	if (qcom_dwmac_sgmii_phy_poll_status(data->regmap,
+-					     QSERDES_QMP_PLL + QSERDES_V5_COM_CMN_STATUS,
++					     QSERDES_QMP_PLL + data->cfg->cmn_status,
+ 					     QSERDES_COM_C_PLL_LOCKED)) {
+ 		dev_err(dev, "PLL Lock Status timed-out");
+ 		return -ETIMEDOUT;
+@@ -346,6 +570,42 @@
+ 	.disable_locking	= true,
+ };
+ 
++/*
++ * The clocks the PHY sends to the clock controller, which muxes them to the
++ * MAC and the PCS. Only their presence matters to the muxes: register them
++ * with the nominal rate of the 1.25 Gbps mode.
++ */
++static int qcom_dwmac_sgmii_phy_register_clks(struct device *dev)
++{
++	struct clk_hw_onecell_data *clks;
++	const char *name;
++	int i, ret;
++
++	clks = devm_kzalloc(dev, struct_size(clks, hws, QCOM_SGMII_NUM_CLKS),
++			    GFP_KERNEL);
++	if (!clks)
++		return -ENOMEM;
++
++	clks->num = QCOM_SGMII_NUM_CLKS;
++
++	for (i = 0; i < QCOM_SGMII_NUM_CLKS; i++) {
++		ret = of_property_read_string_index(dev->of_node,
++						    "clock-output-names", i,
++						    &name);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "missing clock-output-names\n");
++
++		clks->hws[i] = devm_clk_hw_register_fixed_rate(dev, name, NULL,
++							       0,
++							       QCOM_SGMII_CLK_RATE);
++		if (IS_ERR(clks->hws[i]))
++			return PTR_ERR(clks->hws[i]);
++	}
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clks);
++}
++
+ static int qcom_dwmac_sgmii_phy_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_dwmac_sgmii_phy_data *data;
+@@ -359,6 +619,8 @@
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	data->cfg = of_device_get_match_data(dev);
++
+ 	data->speed = SPEED_10;
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+@@ -384,6 +646,12 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (data->cfg->has_clk_outputs) {
++		ret = qcom_dwmac_sgmii_phy_register_clks(dev);
++		if (ret)
++			return ret;
++	}
++
+ 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+ 	if (IS_ERR(provider))
+ 		return PTR_ERR(provider);
+@@ -393,8 +661,29 @@
+ 	return 0;
+ }
+ 
++static const struct qcom_dwmac_sgmii_phy_cfg qcom_dwmac_sgmii_phy_sa8775p_cfg = {
++	.init_1g = qcom_dwmac_sgmii_phy_init_1g,
++	.init_2p5g = qcom_dwmac_sgmii_phy_init_2p5g,
++	.c_ready_status = QSERDES_V5_COM_C_READY_STATUS,
++	.cmn_status = QSERDES_V5_COM_CMN_STATUS,
++};
++
++static const struct qcom_dwmac_sgmii_phy_cfg qcom_dwmac_sgmii_phy_sdx75_cfg = {
++	.init_1g = qcom_dwmac_sgmii_phy_sdx75_init_1g,
++	.init_2p5g = qcom_dwmac_sgmii_phy_sdx75_init_2p5g,
++	.c_ready_status = QSERDES_V6_COM_C_READY_STATUS,
++	.cmn_status = QSERDES_V6_COM_CMN_STATUS,
++	.has_clk_outputs = true,
++};
++
+ static const struct of_device_id qcom_dwmac_sgmii_phy_of_match[] = {
+-	{ .compatible = "qcom,sa8775p-dwmac-sgmii-phy" },
++	{
++		.compatible = "qcom,sa8775p-dwmac-sgmii-phy",
++		.data = &qcom_dwmac_sgmii_phy_sa8775p_cfg,
++	}, {
++		.compatible = "qcom,sdx75-dwmac-sgmii-phy",
++		.data = &qcom_dwmac_sgmii_phy_sdx75_cfg,
++	},
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, qcom_dwmac_sgmii_phy_of_match);

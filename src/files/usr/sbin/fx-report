@@ -1,0 +1,581 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-report: one file that tells a helper what state this router is in, made so that its owner can read every
+# line of it before sending it anywhere. It only reads: nothing on the router is changed, and nothing is sent.
+#   fx-report [make] [--full] [-o FILE] [-p | -P FILE]
+#                         make the bundle (a .tar.gz of text files) and print where it is.
+#                         --full   hide only keys and passwords (for the owner's own record)
+#                         -o FILE  write it there ("-" for standard output) and keep nothing in /tmp
+#                         -p       ask for a password on the terminal and seal the bundle with it
+#                         -P FILE  the same, the password being FILE's first line
+#                         (or the password in the environment as FXREPORT_PASS; never as an argument, where the
+#                         process list would show it)
+#   fx-report list        what goes in, and what never does
+#   fx-report howto       how to open a sealed bundle on another computer
+#   fx-report start [full] [sealed]
+#                         for the web page: make it apart from whoever asked. With "sealed" the password is the
+#                         first line of /var/run/fx-report/pass, which is removed as it is read
+#   fx-report state          for the web page: JSON, how far it is and what was made
+#   fx-report clean          remove the bundles kept in /tmp/fx-report
+#
+# What is hidden unless --full: hardware addresses (the maker's half stays, the rest becomes a number that is
+# the same for the same device all through the bundle), public IPv4 and IPv6 addresses (numbered likewise),
+# Wi-Fi network names, numbers of 14 digits and more (IMEI, IMSI, SIM number), phone numbers, the position, the
+# cell, tower, sector and tracking area, the serial number, DHCP clients' names, the network's own domain and
+# the router's name, key fingerprints.
+# Hidden always: every key, password, passphrase, secret, token and PIN.
+# Never read at all: text messages, the password file, key files, saved Wi-Fi keys, other people's leases by name.
+# A sealed bundle is plain AES-256 as the openssl command makes it ("fx-report howto"), with the owner's own
+# password: no key of ours, nothing the owner cannot get past.
+# FXREPORT_ROOT (tests): a directory to take /etc, /tmp, /proc and /sys from instead of the router's own.
+
+T=/tmp/fx-report			# bundles kept for the web page (RAM: gone at a restart)
+ST=/var/run/fx-report			# the state of a run started for the web page
+ITER=200000				# password stretching rounds; "howto" prints the same number
+RT=${FXREPORT_ROOT:-}
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+howto() {
+	cat <<EOF
+A sealed bundle ends in .tar.gz.enc. It is AES-256-CBC with a key made from your password by PBKDF2
+(SHA-256, $ITER rounds), exactly as the openssl command writes it. To open it, on any computer with openssl
+(Linux, macOS, Git Bash or WSL on Windows):
+
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter $ITER -md sha256 -in fx-report-....tar.gz.enc -out fx-report.tar.gz
+
+It asks for the password. A wrong one ends with "bad decrypt". Then: tar -xzf fx-report.tar.gz
+EOF
+}
+
+list() {
+	cat <<'EOF'
+about/     what the router is: board, release, kernel command line, uptime, which system slot runs
+system/    kernel log, system log, processes, memory, flash use, packages, services, heat, interrupts
+network/   addresses, routes, rules, neighbours, bridges, interface state, firewall rules, queues, OSPF
+wifi/      radios, stations per radio, the access point daemons' logs
+cell/      the connection and why it failed, signal, carriers, signal and data history, the traffic check
+time/      the time daemon's source and offsets, what the GPS receiver hears (not where it is)
+config/    all settings (uci show), the port's own state files in /etc/fx, start-up logs
+README.txt what was asked, how each command ended, what was hidden
+
+Never in it: text messages, /etc/shadow, SSH and TLS keys, saved Wi-Fi keys, DHCP clients' names.
+EOF
+}
+
+# ---- hiding -------------------------------------------------------------------------------------------------
+# One awk program reads every collected file and writes its masked copy. LEVEL=all hides identities too,
+# LEVEL=secrets only keys and passwords. Counts of what was hidden go to OUT/.hidden.
+masker() {
+	cat <<'AWK'
+BEGIN {
+	SQ = "\047"
+	SECRET = "[a-z0-9_]*(password|passwd|passphrase|psk|secret|token|private_key|preshared_key)[a-z0-9_]*|[a-z0-9_]*keys?[0-9]?|pin|pincode|pin_code"
+	PRIVATE = "lat|lon|latitude|longitude|alt_m|altitude|imei|imsi|iccid|msisdn|meid|esn|eid|serialno|serial_number|serialnumber|phone|phone_number|own_number|username|identity|anonymous_identity|hostname|domain|rebind_domain|dns_search"
+	CELL = "id|cell|cell_id|cellid|ci|nci|eci|tower|sector|area|tac|lac|pci|enb|gnb|global_cell_id|neighbour_id"
+	H2 = "[0-9A-Fa-f][0-9A-Fa-f]"
+	MAC = H2 ":" H2 ":" H2 ":" H2 ":" H2 ":" H2
+	D14 = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*"
+	PHONE = "[+][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*"
+	# the second net: this router's own keys and Wi-Fi names, word for word, wherever a rule above missed them
+	while ((getline line < SECRETS) > 0) if (length(line) >= 6) sec[++nsec] = line
+	# NAMES: "kind<tab>value", kind being wifi-name, domain or host-name
+	while ((getline line < NAMES) > 0) { i = index(line, "\t"); if (i && length(line) - i >= 3) { nam[++nnam] = substr(line, i + 1); kind[nnam] = substr(line, 1, i - 1) } }
+}
+function nametok(k, v) {
+	if (k == "wifi-name") return ssidtok(v)
+	if (!((k, v) in other)) other[k, v] = ++nother[k]
+	return "<" k "-" other[k, v] ">"
+}
+function lit(s, list, n, names,    i, k, out, p, b, a, L) {
+	for (i = 1; i <= n; i++) {
+		k = list[i]; L = length(k); out = ""
+		while ((p = index(s, k)) > 0) {
+			b = substr(s, p - 1, 1); a = substr(s, p + L, 1)
+			# a name inside a longer word is another word
+			if (names && (b ~ /[A-Za-z0-9]/ || a ~ /[A-Za-z0-9]/ || (b == "<" && a == ">") || (b == "-" && a == ">"))) { out = out substr(s, 1, p + L - 1); s = substr(s, p + L); continue }
+			out = out substr(s, 1, p - 1) (names ? nametok(kind[i], k) : "<hidden>"); s = substr(s, p + L)
+			count(names ? (kind[i] == "wifi-name" ? "Wi-Fi network names" : "this network's own names (domain, host)") : "keys and passwords")
+		}
+		s = out s
+	}
+	return s
+}
+function count(what) { hidden[what]++ }
+function ssidtok(v) { if (v ~ /^<wifi-name-[0-9]+>$/) return v; if (!(v in ssid)) ssid[v] = ++nssid; return "<wifi-name-" ssid[v] ">" }
+function repl(what, v) {
+	if (v == "<hidden>" || v ~ /^<(wifi-name|domain|host-name)-[0-9]+>$/) return v	# hidden already
+	if (what == "@ssid") { count("Wi-Fi network names"); return ssidtok(v) }
+	count(what); return "<hidden>"
+}
+# the value that follows one of the names: name=value, name: value, "name": "value"
+function byname(s, names, what,    l, out, re, a, c, e, v, eq) {
+	re = "(^|[^a-z0-9_])(" names ")[\"" SQ "]?[ \t]*[=:][ \t]*"
+	out = ""
+	while (1) {
+		l = tolower(s)
+		if (!match(l, re)) break
+		a = RSTART + RLENGTH
+		eq = (substr(l, RSTART, RLENGTH) ~ /=[ \t]*$/)
+		c = substr(s, a, 1)
+		out = out substr(s, 1, a - 1); s = substr(s, a)
+		if (c == "{" || c == "[") {
+			if (what != "keys and passwords") continue	# a group or a list: the names inside it decide
+			# a list of keys: all of it goes, on this line or down to the line that closes it
+			e = index(s, c == "[" ? "]" : "}")
+			count(what)
+			if (e) { out = out c "<hidden>" substr(s, e, 1); s = substr(s, e + 1); continue }
+			out = out c " <hidden>"; s = ""; block = (c == "[" ? "]" : "}"); break
+		}
+		if (c == "\"" || c == SQ) {
+			if (eq) {		# uci: the rest of the line, lists too; one value alone keeps its own number
+				v = substr(s, 2, length(s) - 2)
+				if (substr(s, length(s)) != c || index(v, c)) v = s
+				out = out c repl(what, v) c; s = ""; break
+			}
+			e = index(substr(s, 2), c)
+			if (!e) { out = out c repl(what, s); s = ""; break }
+			v = substr(s, 2, e - 1)
+			out = out c (v == "" ? "" : repl(what, v)) c
+			s = substr(s, e + 2)
+		} else {
+			match(s, /^[^] \t,;}]*/)	# "]" first: inside a bracket a backslash does not escape it
+			v = substr(s, 1, RLENGTH)
+			out = out ((v == "" || v == "null" || v == "true" || v == "false") ? v : repl(what, v))
+			s = substr(s, RLENGTH + 1)
+		}
+	}
+	return out s
+}
+function macs(s,    out, m, b, a, k) {
+	out = ""
+	while (match(s, MAC)) {
+		m = tolower(substr(s, RSTART, RLENGTH))
+		b = substr(s, RSTART - 1, 1); a = substr(s, RSTART + RLENGTH, 1)
+		out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+		# part of something longer (an IPv6 address, a hex dump), broadcast, all zero, a group address: left
+		if (b ~ /[0-9A-Fa-f:]/ || a ~ /[0-9A-Fa-f:]/ || m == "ff:ff:ff:ff:ff:ff" || m == "00:00:00:00:00:00" || substr(m, 2, 1) ~ /[13579bdf]/) { out = out m; continue }
+		if (!(m in mac)) mac[m] = ++nmac
+		count("hardware addresses")
+		out = out substr(m, 1, 8) ":xx:xx:" sprintf("%02x", mac[m])
+	}
+	return out s
+}
+function one6(t,    c, x, L, R, nl, nr, G, i, n, net, host) {
+	if (t !~ /^[23][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]:/) return t	# only addresses the internet can reach
+	x = t; c = gsub(/:/, ":", x)
+	if (index(t, "::")) {
+		i = index(t, "::")
+		nl = split(substr(t, 1, i - 1), L, ":"); nr = split(substr(t, i + 2), R, ":")
+		if (substr(t, i + 2) == "") nr = 0
+		if (nl + nr > 7) return t
+		n = 0
+		for (i = 1; i <= nl; i++) G[++n] = L[i]
+		for (i = nl + nr; i < 8; i++) G[++n] = "0"
+		for (i = 1; i <= nr; i++) G[++n] = R[i]
+	} else {
+		if (c != 7) return t
+		split(t, G, ":")
+	}
+	for (i = 1; i <= 8; i++) { G[i] = tolower(G[i]); sub(/^0+/, "", G[i]); if (G[i] == "") G[i] = "0" }
+	net = G[1] ":" G[2] ":" G[3] ":" G[4]; host = G[5] ":" G[6] ":" G[7] ":" G[8]
+	if (!(net in net6)) net6[net] = ++nnet6
+	if (!(host in host6)) host6[host] = ++nhost6
+	count("public IPv6 addresses")
+	return "<ip6-net" net6[net] "-host" host6[host] ">"
+}
+function ip6s(s,    out, t) {
+	out = ""
+	while (match(s, /[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*/)) {
+		t = substr(s, RSTART, RLENGTH)
+		out = out substr(s, 1, RSTART - 1) one6(t); s = substr(s, RSTART + RLENGTH)
+	}
+	return out s
+}
+function one4(t,    p, i) {
+	split(t, p, ".")
+	for (i = 1; i <= 4; i++) if (p[i] + 0 > 255 || length(p[i]) > 3) return t
+	if (p[1] == 10 || p[1] == 127 || p[1] == 0 || p[1] >= 224) return t
+	if (p[1] == 172 && p[2] >= 16 && p[2] <= 31) return t
+	if (p[1] == 192 && (p[2] == 168 || (p[2] == 0 && p[3] == 0))) return t
+	if (p[1] == 169 && p[2] == 254) return t
+	if (p[1] == 100 && p[2] >= 64 && p[2] <= 127) return t
+	if (!(t in ip4)) ip4[t] = ++nip4
+	count("public IPv4 addresses")
+	return "<ip4-" ip4[t] ">"
+}
+function ip4s(s,    out, t, b, a) {
+	out = ""
+	while (match(s, /[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/)) {
+		t = substr(s, RSTART, RLENGTH)
+		b = substr(s, RSTART - 1, 1); a = substr(s, RSTART + RLENGTH, 2)
+		out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+		if (b ~ /[.A-Za-z]/ || a ~ /^[.][0-9]/) {	# five numbers and more, or glued to a word: a version, not an address
+			match(s, /^[0-9.]*/); out = out t substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1); continue
+		}
+		out = out one4(t)
+	}
+	return out s
+}
+function runs(s, re, what, word,    out, t, b, a) {
+	out = ""
+	while (match(s, re)) {
+		t = substr(s, RSTART, RLENGTH); b = substr(s, RSTART - 1, 1); a = substr(s, RSTART + RLENGTH, 1)
+		out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+		# a memory address or a run of zeros in a kernel line is not anybody's number
+		if (b ~ /[xX0-9A-Fa-f]/ || a ~ /[A-Fa-f]/ || t ~ /^0+$/) { out = out t; continue }
+		count(what)
+		out = out "<" word " of " length(t) " digits hidden>"
+	}
+	return out s
+}
+function mask(s,    i, q, e, v) {
+	if (block != "") {		# inside a list of keys that began on a line above
+		v = s; gsub(/[ \t,]/, "", v)
+		if (v == block) { block = ""; return s }
+		count("keys and passwords"); match(s, /^[ \t]*/); return substr(s, 1, RLENGTH) "<hidden>"
+	}
+	s = lit(s, sec, nsec, 0)
+	s = byname(s, SECRET, "keys and passwords")
+	if (LEVEL != "all") return s
+	# the system log's lines about DHCP clients end in the client's own name; name lookups say what was looked up
+	if (s ~ /dnsmasq\[[0-9]+\]: (query|reply|forwarded|cached|config)[[ ]/) { count("name lookups (lines dropped)"); return "" }
+	if (s ~ /(dnsmasq-dhcp|odhcpd)\[/) {
+		if (match(s, MAC)) { s = substr(s, 1, RSTART + RLENGTH - 1) " <name hidden>"; count("DHCP client names") }
+		else if (match(s, /(dnsmasq-dhcp|odhcpd)\[[0-9]+\]: [A-Za-z0-9-]+\([^)]*\) [^ ]+/)) { s = substr(s, 1, RSTART + RLENGTH - 1) " <rest hidden>"; count("DHCP client names") }
+	}
+	s = byname(s, PRIVATE, "identities and position")
+	if (FILENAME ~ /\/cell\//) s = byname(s, CELL, "cell, tower and area")
+	s = byname(s, "ssid|essid|network_name", "@ssid")
+	if (match(s, /^[ \t]*ssid /)) { v = substr(s, RSTART + RLENGTH); count("Wi-Fi network names"); s = substr(s, 1, RSTART + RLENGTH - 1) ssidtok(v) }
+	else if ((i = index(s, "ssid \"")) > 0) {
+		q = substr(s, i + 6); e = index(q, "\"")
+		if (e) { count("Wi-Fi network names"); s = substr(s, 1, i + 5) ssidtok(substr(q, 1, e - 1)) substr(q, e) }
+	}
+	while (match(s, /(SHA256|MD5):[A-Za-z0-9+\/=:]+/)) { count("key fingerprints"); s = substr(s, 1, RSTART - 1) "<key fingerprint hidden>" substr(s, RSTART + RLENGTH) }
+	s = macs(s); s = ip6s(s); s = ip4s(s)
+	s = runs(s, PHONE, "phone numbers", "phone number")
+	s = runs(s, D14, "long numbers (IMEI, IMSI, SIM number)", "number")
+	s = lit(s, nam, nnam, 1)
+	return s
+}
+FNR == 1 {
+	if (o != "") close(o)
+	o = OUT "/" FILENAME; block = ""
+}
+{
+	# address reservations and local names carry the names of the people and things in the house
+	if (LEVEL == "all" && FILENAME ~ /config\/uci\.txt$/ && $0 ~ /^dhcp\./) {
+		if (match($0, /^dhcp\.[^.=]+=/)) {
+			sec = substr($0, 6, RLENGTH - 6)
+			priv[sec] = ($0 ~ /=(host|domain|cname|srvhost|mxhost)$/)
+			if (priv[sec]) { count("DHCP reservations and local names (sections dropped)"); print "dhcp.<hidden>=" substr($0, RLENGTH + 1) > o; next }
+		} else if (match($0, /^dhcp\.[^.=]+\./)) {
+			if (priv[substr($0, 6, RLENGTH - 6)]) next
+		}
+	}
+	r = mask($0)
+	if (r == "" && $0 != "") next
+	print r > o
+}
+END {
+	for (w in hidden) print hidden[w] "\t" w > (OUT "/.hidden")
+}
+AWK
+}
+
+# ---- collecting ---------------------------------------------------------------------------------------------
+# put SECONDS FILE COMMAND...: the command's output into the bundle. One that does not end in time is stopped
+# (a hung log reader must not hang the report). How each ended goes to the index.
+put() {
+	local s=$1 f=$2 p rc; shift 2
+	step "$f"
+	mkdir -p "$RAW/${f%/*}"
+	"$@" > "$RAW/$f" 2>&1 < /dev/null &
+	p=$!; echo "$p $(( $(date +%s) + s ))" > "$WATCH"
+	wait $p; rc=$?; : > "$WATCH"
+	if [ -e "$WATCH.stopped" ]; then
+		rm -f "$WATCH.stopped"; echo "[fx-report: stopped, it did not end within $s seconds]" >> "$RAW/$f"
+		printf '%-32s stopped after %s s   %s\n' "$f" "$s" "$*" >> "$IDX"
+	else
+		printf '%-32s %-19s %s\n' "$f" "ended with $rc" "$*" >> "$IDX"
+	fi
+}
+# keep FILE AS: a file as it is (its last 300 kB), when it is there
+keep() {
+	[ -f "$RT$1" ] || { printf '%-32s %-19s %s\n' "$2" "not there" "$1" >> "$IDX"; return; }
+	mkdir -p "$RAW/${2%/*}"; tail -c 300000 "$RT$1" > "$RAW/$2"
+	printf '%-32s %-19s %s\n' "$2" "copied" "$1" >> "$IDX"
+}
+step() { [ -n "$STATEFILE" ] && echo "working $1" > "$STATEFILE"; return 0; }
+have() { command -v "$1" >/dev/null 2>&1; }
+# the openssl command: this build's own wrapper (its libraries kept apart from the stock ones), else the system's
+OSSL=$(command -v fx-openssl 2>/dev/null || command -v openssl 2>/dev/null)
+
+heat() {
+	for z in $RT/sys/class/thermal/thermal_zone*; do
+		[ -r $z/temp ] && echo "$(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"
+	done
+}
+services() {
+	for i in $RT/etc/init.d/*; do
+		n=${i##*/}; e=off; ls $RT/etc/rc.d/S??$n >/dev/null 2>&1 && e=on
+		echo "$n start-at-boot=$e"
+	done
+}
+stations() {
+	for d in $(iw dev 2>/dev/null | sed -n 's/^[ \t]*Interface //p'); do
+		echo "== $d"; iw dev $d info 2>&1; iw dev $d station dump 2>&1
+	done
+}
+ports() {
+	for d in $RT/sys/class/net/eth*; do
+		[ -e $d ] || continue; d=${d##*/}
+		echo "== $d: link $(cat $RT/sys/class/net/$d/carrier 2>/dev/null) speed $(cat $RT/sys/class/net/$d/speed 2>/dev/null) duplex $(cat $RT/sys/class/net/$d/duplex 2>/dev/null) mtu $(cat $RT/sys/class/net/$d/mtu 2>/dev/null)"
+	done
+}
+fxfiles() {
+	ls -la $RT/etc/fx 2>&1
+	for f in fx-cell fx-lcd-state; do [ -f $RT/tmp/$f ] && echo "/tmp/$f: $(head -c 300 $RT/tmp/$f)"; done
+	for f in $RT/var/run/fx-cell/* $RT/var/run/fx-datapath; do [ -f $f ] && echo "$f: $(head -c 300 $f)"; done
+	return 0
+}
+modems() {
+	for r in $RT/sys/class/remoteproc/remoteproc*; do
+		[ -e $r ] && echo "${r##*/} $(cat $r/name 2>/dev/null) $(cat $r/state 2>/dev/null)"
+	done
+	return 0
+}
+
+collect() {
+	put 5 about/board.json ubus call system board
+	keep /etc/openwrt_release about/release.txt
+	keep /proc/cmdline about/cmdline.txt
+	put 3 about/uptime.txt uptime
+	put 3 about/pages.txt fx-pagestamp show
+	put 5 system/dmesg.txt dmesg
+	put 8 system/log.txt logread
+	put 5 system/processes.txt ps w
+	keep /proc/meminfo system/memory.txt
+	put 5 system/flash.txt df -h
+	keep /proc/mounts system/mounts.txt
+	keep /proc/mtd system/partitions.txt
+	keep /proc/interrupts system/interrupts.txt
+	keep /proc/net/softnet_stat system/softnet.txt
+	keep /proc/loadavg system/load.txt
+	put 8 system/packages.txt opkg list-installed
+	put 5 system/services.txt services
+	put 5 system/heat.txt heat
+	put 3 system/modem-processor.txt modems
+	keep /etc/crontabs/root system/cron.txt
+	put 5 system/modules.txt lsmod
+	put 5 network/addresses.txt ip addr
+	put 5 network/links.txt ip -s link
+	put 5 network/routes4.txt ip -4 route show table all
+	put 5 network/routes6.txt ip -6 route show table all
+	put 5 network/rules.txt ip rule
+	put 5 network/rules6.txt ip -6 rule
+	put 5 network/neighbours.txt ip neigh
+	put 5 network/bridge.txt bridge link
+	put 5 network/ports.txt ports
+	put 6 network/interfaces.json ubus call network.interface dump
+	put 6 network/devices.json ubus call network.device status
+	put 8 network/firewall.txt nft list ruleset
+	put 5 network/queues.txt tc -s qdisc
+	keep /proc/sys/net/netfilter/nf_conntrack_count network/tracked-connections.txt
+	keep /tmp/resolv.conf.d/resolv.conf.auto network/resolvers.txt
+	have birdc && {
+		b=; [ -e $RT/var/run/fx-bird.ctl ] && b="-s /var/run/fx-bird.ctl"	# where fx-ospf's own router daemon listens
+		put 5 network/ospf-protocols.txt birdc $b show protocols; put 5 network/ospf-neighbours.txt birdc $b show ospf neighbors
+		put 5 network/ospf-routes.txt birdc $b show route count
+	}
+	put 5 wifi/radios.txt iw dev
+	put 8 wifi/stations.txt stations
+	put 5 wifi/region.txt iw reg get
+	put 6 wifi/netifd.json ubus call network.wireless status
+	for f in $RT/tmp/fx-hostapd-*.log; do [ -f $f ] && keep ${f#$RT} wifi/${f##*/}.txt; done
+	have fx-control && { put 6 cell/connection.json fx-control look; put 14 cell/status.txt fx-control radio; put 5 cell/history.txt fx-control history; }
+	have fx-radio && { put 12 cell/radio.json fx-radio json; put 12 cell/modem.json fx-radio modem; }
+	have fx-signal && { put 5 cell/signal-3-hours.json fx-signal show 180; put 5 cell/signal-hours.json fx-signal show hours; }
+	have fx-usage && put 5 cell/data-use.json fx-usage show
+	have fx-datapath && put 5 cell/data-path.txt fx-datapath status
+	have fx-cellcheck && put 5 cell/traffic-check.txt fx-cellcheck verdict
+	have chronyc && {
+		c=; [ -e $RT/var/run/fx-time/chronyd.sock ] && c="-h /var/run/fx-time/chronyd.sock"	# the port's own time daemon
+		put 5 time/tracking.txt chronyc $c -n tracking; put 5 time/sources.txt chronyc $c -n sources; put 5 time/source-figures.txt chronyc $c -n sourcestats
+	}
+	put 3 time/clock.txt date
+	have fx-gps && put 5 time/gps.json fx-gps look
+	put 8 config/uci.txt uci show
+	put 5 config/fx-state.txt fxfiles
+	keep /etc/fx/gateway.conf config/gateway.conf.txt
+	keep /etc/fx/gateway-auto.log config/gateway-auto.log.txt
+	keep /etc/fx/revert-once.log config/revert-once.log.txt
+	keep /tmp/fx-up.log config/start-up.log.txt
+	keep /tmp/fx-datapath.log config/data-path.log.txt
+	have fx-trial && put 5 config/trial.txt fx-trial status
+}
+
+# make LEVEL OUTFILE(or - or "") : the whole run. Prints the bundle's path when it kept one.
+make() {
+	local level=$1 out=$2 name W n sealed=no t0=$(date +%s)
+	[ -n "$FXREPORT_PASS" ] && [ -z "$OSSL" ] && { echo "fx-report: a password needs the openssl command (package openssl-util), which is not installed" >&2; return 2; }
+	mkdir -p $T && chmod 700 $T || { echo "fx-report: cannot make $T" >&2; return 1; }
+	mkdir $T/.lock 2>/dev/null || {
+		[ -e /proc/$(cat $T/.lock/pid 2>/dev/null)/cmdline ] && { echo "fx-report: another one is being made" >&2; return 3; }
+		rm -rf $T/.lock; mkdir $T/.lock || return 1
+	}
+	echo $$ > $T/.lock/pid
+	name=fx-report-$(date +%Y%m%d-%H%M%S)
+	W=$T/.work; rm -rf $W; mkdir -p $W/raw/$name $W/out/$name
+	RAW=$W/raw/$name; IDX=$W/index; WATCH=$W/watch; : > $IDX; : > $WATCH
+	# the watcher: stops a command that is past its time
+	( while :; do
+		sleep 1
+		read p t 2>/dev/null < $WATCH || continue
+		[ -n "$p" ] && [ "$(date +%s)" -ge "$t" ] && { : > $WATCH.stopped; kill $p 2>/dev/null; sleep 1; kill -9 $p 2>/dev/null; : > $WATCH; }
+	done ) >/dev/null 2>&1 &
+	WPID=$!
+	trap "kill $WPID 2>/dev/null; rm -rf $W $T/.lock" EXIT	# the names are put in now: W is this function's own
+	trap 'exit 1' INT TERM
+	collect
+	kill $WPID 2>/dev/null
+	step "hiding"
+	( cd $W/raw && find . -type d ) | while read -r d; do mkdir -p "$W/out/$d"; done
+	masker > $W/mask.awk
+	# this router's own keys and Wi-Fi names, for the masker's second net; the lists never leave this directory
+	{ for k in $RT/etc/fx/wifi-key $RT/etc/fx/wifi-keys/*; do [ -f "$k" ] && head -n 1 "$k"; done
+	  uci show 2>/dev/null | awk -F= '{ n = $1; sub(/.*[.]/, "", n) }
+		tolower(n) ~ /(password|passwd|passphrase|psk|secret|token|key[0-9]?)$/ { m = split(substr($0, length($1) + 2), a, "\047"); for (i = 2; i <= m; i += 2) print a[i] }'
+	} 2>/dev/null | sort -u > $W/secrets
+	: > $W/names
+	[ $level = all ] && {
+		uci show wireless 2>/dev/null | sed -n "s/^wireless[.].*[.]ssid='\(.*\)'\$/wifi-name\t\1/p"
+		# the network's own domain: what the name server is told to treat as local, and what resolvers search
+		{ uci show dhcp 2>/dev/null | sed -n "s/^dhcp[.].*[.]\(domain\|local\|rebind_domain\|server\|address\)=//p" | tr "'/ " '\n\n\n'
+		  sed -n 's/^\(search\|domain\) //p' $RT/tmp/resolv.conf $RT/tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null | tr ' ' '\n'
+		  sed -n 's/^\(NAMES\|REBIND\)=//p' $RT/etc/fx/gateway.conf 2>/dev/null | tr '"/ ' '\n\n\n'
+		} | grep -E '^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$' | grep -v -E '^[0-9.]+$|^(home[.]arpa|in-addr[.]arpa|ip6[.]arpa)$' | awk 'length($0) >= 4' | sed 's/^/domain\t/'
+		# the router's own name, unless it is the stock one (which is all over the release texts)
+		h=$(uci -q get system.@system[0].hostname); case "$h" in ''|OpenWrt|openwrt|FX4200|fx4200) ;; *) [ ${#h} -ge 5 ] && printf 'host-name\t%s\n' "$h";; esac
+	} | sort -u > $W/names
+	( cd $W/raw && find . -type f | sed 's/^\.\///' ) > $W/files
+	n=$(wc -l < $W/files)
+	[ "$n" -gt 0 ] && ( cd $W/raw && xargs awk -v LEVEL=$level -v OUT=$W/out -v SECRETS=$W/secrets -v NAMES=$W/names -f $W/mask.awk < $W/files ) 2> $W/mask.err
+	# a file the masker wrote nothing for (it was empty, or every line was dropped) is still part of the record
+	while read -r f; do [ -e "$W/out/$f" ] || : > "$W/out/$f"; done < $W/files
+	[ -s $W/mask.err ] && { echo "fx-report: the hiding step failed, nothing was made: $(head -1 $W/mask.err)" >&2; return 4; }
+	{
+		echo "fx-report: the state of this router at $(date '+%Y-%m-%d %H:%M:%S %Z'), made in $(( $(date +%s) - t0 )) seconds."
+		echo "It was only read: nothing was changed and nothing was sent. Read it before you pass it on."
+		echo
+		if [ $level = all ]; then
+			echo "Hidden in this bundle (the same thing gets the same number everywhere, so a helper can still follow it):"
+		else
+			echo "This is the FULL kind: only keys and passwords are hidden. It names this router, its SIM, its"
+			echo "place and the devices on its network. Hidden:"
+		fi
+		[ -s $W/out/.hidden ] && sort -t "$(printf '\t')" -k2 $W/out/.hidden | awk -F '\t' '{ printf "  %6d  %s\n", $1, $2 }' || echo "  nothing matched"
+		echo
+		echo "Never read at all: text messages, the password file, SSH and TLS keys, saved Wi-Fi keys."
+		echo "Private addresses (10.x, 172.16-31.x, 192.168.x, fd.., fe80..) are left: a route cannot be read without them."
+		echo
+		echo "Each file, how its command ended, and the command:"
+		cat $IDX
+	} > $W/out/$name/README.txt
+	rm -f $W/out/.hidden
+	step "packing"
+	tar -C $W/out -czf $W/$name.tar.gz $name || { echo "fx-report: packing failed" >&2; return 5; }
+	f=$W/$name.tar.gz
+	if [ -n "$FXREPORT_PASS" ]; then
+		step "sealing"
+		$OSSL enc -aes-256-cbc -pbkdf2 -iter $ITER -md sha256 -salt -pass env:FXREPORT_PASS -in $f -out $f.enc 2> $W/seal.err || { echo "fx-report: sealing failed: $(head -1 $W/seal.err)" >&2; return 6; }
+		rm -f $f; f=$f.enc; sealed=yes
+	fi
+	case "$out" in
+	-) cat $f;;
+	'') rm -f $T/fx-report-*.tar.gz $T/fx-report-*.tar.gz.enc; mv $f $T/ && chmod 600 $T/${f##*/}; out=$T/${f##*/}; echo "$out";;
+	*) cp $f "$out" && chmod 600 "$out" && echo "$out" || return 7;;
+	esac
+	MADE="$out"; SEALED=$sealed; FILES=$n
+	return 0
+}
+
+case "${1:-make}" in
+list) list;;
+howto) howto;;
+clean) rm -rf $T $ST; echo "removed";;
+state)
+	mkdir -p $ST && chmod 700 $ST		# the page may write a password there next
+	. /usr/share/libubox/jshn.sh
+	json_init
+	s=none; w=
+	[ -s $ST/state ] && read -r s w < $ST/state
+	# a run whose process is gone without a result has failed
+	[ "$s" = working ] && ! [ -e /proc/$(cat $ST/pid 2>/dev/null)/cmdline ] && { s=failed; w="it ended without a result"; }
+	json_add_string state "$s"
+	case $s in
+	done)	f=$(sed -n 1p $ST/made); json_add_string file "$f"; json_add_string name "${f##*/}"
+		json_add_int bytes "$(wc -c < "$f" 2>/dev/null || echo 0)"
+		json_add_string sealed "$(sed -n 2p $ST/made)"; json_add_string kind "$(sed -n 3p $ST/made)"
+		json_add_string made "$(sed -n 4p $ST/made)"; json_add_int files "$(sed -n 5p $ST/made)"
+		[ -f "$f" ] || json_add_string gone yes;;
+	working) json_add_string step "$w";;
+	failed) json_add_string why "$w${w:+ }$(head -c 300 $ST/err 2>/dev/null)";;
+	esac
+	json_add_boolean can_seal "$([ -n "$OSSL" ] && echo 1 || echo 0)"
+	json_add_int rounds $ITER
+	json_dump;;
+start)
+	mkdir -p $ST && chmod 700 $ST
+	[ -s $ST/state ] && read -r s w < $ST/state && [ "$s" = working ] && [ -e /proc/$(cat $ST/pid 2>/dev/null)/cmdline ] && { echo "already going"; exit 0; }
+	# A web page cannot hand a command an environment (rpcd refuses it), and an argument would show in the process
+	# list. So the page writes the password into $ST/pass, which only root reads, and says "sealed": it is read
+	# here and removed at once. Without that word a left-over file is removed unread.
+	k=all; seal=; for a in "$2" "$3"; do case "$a" in full) k=secrets;; sealed) seal=1;; esac; done
+	if [ -n "$seal" ]; then
+		[ -s $ST/pass ] || { rm -f $ST/pass; echo "no password arrived"; exit 2; }
+		IFS= read -r FXREPORT_PASS < $ST/pass; rm -f $ST/pass; export FXREPORT_PASS
+		[ -n "$FXREPORT_PASS" ] || { echo "no password arrived"; exit 2; }
+	else
+		rm -f $ST/pass
+	fi
+	[ -n "$FXREPORT_PASS" ] && [ -z "$OSSL" ] && { echo "a password needs the openssl command (package openssl-util)"; exit 2; }
+	echo "working starting" > $ST/state
+	# Not by "&": it would keep the web server's pipes, which waits for them to close and calls the click failed.
+	start-stop-daemon -S -b -x /usr/sbin/fx-report -- job $k
+	echo "started";;
+job)
+	echo $$ > $ST/pid; STATEFILE=$ST/state
+	if make "$2" "" > $ST/out 2> $ST/err; then
+		{ echo "$MADE"; echo "$SEALED"; [ "$2" = all ] && echo hidden || echo full; date '+%Y-%m-%d %H:%M:%S'; echo "$FILES"; } > $ST/made
+		echo "done" > $ST/state
+	else
+		echo "failed" > $ST/state
+	fi;;
+make|--full|-o|-p|-P)
+	[ "$1" = make ] && shift
+	level=all; out=
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--full) level=secrets;;
+		-o) out=$2; shift;;
+		-p) [ -t 0 ] || { echo "fx-report: -p asks on a terminal; without one use -P FILE or FXREPORT_PASS" >&2; exit 2; }
+		    printf 'Password for the bundle: ' >&2; stty -echo 2>/dev/null; read -r FXREPORT_PASS; stty echo 2>/dev/null; echo >&2
+		    printf 'Once more: ' >&2; stty -echo 2>/dev/null; read -r again; stty echo 2>/dev/null; echo >&2
+		    [ "$FXREPORT_PASS" = "$again" ] || { echo "fx-report: the two did not match" >&2; exit 2; }
+		    [ -n "$FXREPORT_PASS" ] || { echo "fx-report: an empty password seals nothing" >&2; exit 2; };;
+		-P) [ -r "$2" ] || { echo "fx-report: cannot read $2" >&2; exit 2; }; FXREPORT_PASS=$(head -n 1 "$2"); shift
+		    [ -n "$FXREPORT_PASS" ] || { echo "fx-report: the first line of that file is empty" >&2; exit 2; };;
+		*) echo "fx-report: unknown word '$1' (see the head of $0)" >&2; exit 2;;
+		esac
+		shift
+	done
+	export FXREPORT_PASS
+	make $level "$out" || exit $?
+	[ "$out" = - ] && exit 0
+	[ $level = secrets ] && echo "FULL kind: it names this router, its SIM, its place and its clients. Keep it to yourself." >&2
+	[ "$SEALED" = yes ] && echo "sealed with your password; how to open it: fx-report howto" >&2
+	exit 0;;
+*) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
+esac

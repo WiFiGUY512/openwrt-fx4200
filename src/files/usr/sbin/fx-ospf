@@ -1,0 +1,92 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-ospf conf | start | stop | status | routes
+# OSPF on the link to the core (bird 2). Optional: on when gateway.conf has OSPF="<area>" (e.g. OSPF="0.0.0.0").
+# What it does, and nothing more:
+#   - becomes an OSPF neighbour of the core on ONE interface (OSPF_IF, default = UPLINK). No other interface
+#     ever speaks OSPF: every one not named is left out of the configuration.
+#   - puts the routes the core announces into the routing table (the INSIDE routes then need no upkeep;
+#     the static ones from gateway.conf stay as the fallback, with a better metric).
+#   - announces a default route to the core ONLY while this router itself has a way out: its best default
+#     route leaves by a device other than the link to the core (OSPF_DEFAULT=1, the default). With cellular
+#     as the only way out: cellular down = the announcement is withdrawn within seconds. A wired WAN set as
+#     another way out counts too. OSPF_OUT narrows which devices count.
+# Settings (gateway.conf; all but OSPF have defaults):
+#   OSPF          area, e.g. 0.0.0.0. Empty = OSPF off.
+#   OSPF_IF       interface (default UPLINK)       OSPF_TYPE   ptp | broadcast (default ptp)
+#   OSPF_ID       router id (default ADDR)         OSPF_HELLO / OSPF_DEAD  seconds (default 10 / 40)
+#   OSPF_DEFAULT  1 = announce the default while there is a way out, 0 = never
+#   OSPF_OUT      device name patterns that count as a way out (default "*" = any but OSPF_IF), e.g. "rmnet_data* clat0"
+#   OSPF_OUT_TABLE  kernel routing table to look for that default route in (default: the main one; the bench uses its own)
+#   OSPF_COST     cost of the link (default 10)    OSPF_PASS   plain-text key, if the core asks for one
+C=${FX_GATEWAY_CONF:-/etc/fx/gateway.conf}; [ -f $C ] && . $C
+: ${OSPF_IF:=$UPLINK} ${OSPF_TYPE:=ptp} ${OSPF_ID:=$ADDR} ${OSPF_HELLO:=10} ${OSPF_DEAD:=40} ${OSPF_DEFAULT:=1} ${OSPF_COST:=10}
+: ${OSPF_OUT:="*"}
+F=/var/etc/fx-bird.conf; S=/var/run/fx-bird.ctl
+bc() { birdc -s $S "$@" 2>/dev/null; }
+conf() {
+	[ -n "$OSPF" ] || { echo "OSPF is off (no OSPF=\"<area>\" in $C)"; return 1; }
+	[ -n "$OSPF_IF" ] && [ -n "$OSPF_ID" ] || { echo "OSPF needs an interface and a router id (UPLINK and ADDR, or OSPF_IF and OSPF_ID)"; return 1; }
+	out=; for d in $OSPF_OUT; do out="$out${out:+ || }ifname ~ \"$d\""; done
+	way="if net = 0.0.0.0/0 && ifname != \"$OSPF_IF\" && ($out) then accept; reject;"
+	mkdir -p /var/etc
+	cat > $F <<EOC
+# written by fx-ospf from $C: do not edit, it is rewritten at every start
+log syslog { warning, error, fatal };
+router id $OSPF_ID;
+protocol device { scan time 5; }
+# the kernel's table: give it what the core announces; take from it only a default route that is a way out
+# (to announce it)
+$(if [ -n "$OSPF_OUT_TABLE" ]; then cat <<EOK
+ipv4 table out4;
+protocol kernel fxout { kernel table $OSPF_OUT_TABLE; learn; scan time 5; ipv4 { table out4; import filter { $way }; export none; }; }
+protocol pipe fxoutpipe { table out4; peer table master4; export all; import none; }
+protocol kernel fxkernel {
+	metric 64; scan time 5;
+	ipv4 { import none;
+EOK
+else cat <<EOK
+protocol kernel fxkernel {
+	learn; metric 64; scan time 5;
+	ipv4 { import filter { $way };
+EOK
+fi)
+		export filter { if source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] then accept; reject; };
+	};
+}
+protocol ospf v2 fxospf {
+	ipv4 {
+		import all;
+		export filter { if $OSPF_DEFAULT = 1 && net = 0.0.0.0/0 && source = RTS_INHERIT then accept; reject; };
+	};
+	area $OSPF {
+		interface "$OSPF_IF" {
+			type $OSPF_TYPE; hello $OSPF_HELLO; dead $OSPF_DEAD; cost $OSPF_COST;
+$([ -n "$OSPF_PASS" ] && printf '\t\t\tauthentication simple; password "%s";\n' "$OSPF_PASS")
+		};
+	};
+}
+EOC
+	chmod 600 $F
+	bird -p -c $F || { echo "the OSPF configuration does not parse: see above"; return 1; }
+}
+case "$1" in
+conf) conf && echo "written: $F";;
+start) conf >/dev/null || { conf; exit 1; }; /etc/init.d/fx-ospf start;;
+stop) /etc/init.d/fx-ospf stop;;
+routes) bc show route;;
+status|"")
+	[ -n "$OSPF" ] || { echo "OSPF: off (no OSPF=\"<area>\" in $C)"; exit 0; }
+	pidof bird >/dev/null || { echo "OSPF: set for area $OSPF on $OSPF_IF, but not running (fx-ospf start; logread -e bird)"; exit 1; }
+	n=$(bc show ospf neighbors fxospf | grep -c "$OSPF_IF")
+	full=$(bc show ospf neighbors fxospf | grep "$OSPF_IF" | grep -ci 'full')
+	learned=$(bc show route protocol fxospf | grep -c '^[0-9]')
+	if bc show route export fxospf | grep -q '^0.0.0.0/0'; then d="announcing the default route (way out: $(bc show route 0.0.0.0/0 export fxospf | sed -n 's/.* \(on\|dev\) \([^ ]*\).*/\2/p' | head -1))"
+	elif [ "$OSPF_DEFAULT" = 1 ]; then d="NOT announcing a default route: this router has no way out (no default route by a device other than $OSPF_IF$([ "$OSPF_OUT" = '*' ] || echo ", among: $OSPF_OUT"))"
+	else d="default route announcement switched off (OSPF_DEFAULT=0)"; fi
+	if [ "$full" -ge 1 ]; then echo "OSPF: neighbour up on $OSPF_IF (area $OSPF), $learned routes learned; $d"
+	elif [ "$n" -ge 1 ]; then echo "OSPF: a neighbour answers on $OSPF_IF but is not fully up yet (wait 40 s; if it stays: area, hello/dead times, network type or key differ from the core's); $d"
+	else echo "OSPF: no neighbour on $OSPF_IF: is the link up, is the core set for area $OSPF, type $OSPF_TYPE, hello $OSPF_HELLO / dead $OSPF_DEAD? $d"; fi;;
+*) echo "usage: fx-ospf conf|start|stop|status|routes"; exit 1;;
+esac

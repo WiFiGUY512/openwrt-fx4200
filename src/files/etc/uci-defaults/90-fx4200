@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+uci -q batch <<E
+set system.@system[0].hostname='FX4200-OpenWrt'
+delete network.@device[0]
+delete network.lan
+delete network.wan
+delete network.wan6
+set network.brlan=device
+set network.brlan.name='br-lan'
+set network.brlan.type='bridge'
+add_list network.brlan.ports='eth0'
+add_list network.brlan.ports='eth2'
+add_list network.brlan.ports='eth3'
+add_list network.brlan.ports='usb0'
+set network.eth2dev=device
+set network.eth2dev.name='eth2'
+set network.eth2dev.macaddr='<LAN2-MAC>'
+set network.eth3dev=device
+set network.eth3dev.name='eth3'
+set network.eth3dev.macaddr='<LAN3-MAC>'
+set network.lan=interface
+set network.lan.device='br-lan'
+set network.lan.proto='static'
+set network.lan.ipaddr='192.168.1.1'
+set network.lan.netmask='255.255.255.0'
+set network.wan=interface
+set network.wan.device='eth1'
+set network.wan.proto='dhcp'
+set network.wwan=interface
+set network.wwan.device='rmnet_data0'
+set network.wwan.proto='qrtr'
+set network.wwan.auto='0'
+set network.wwan.metric='20'
+set network.clat=interface
+set network.clat.device='clat0'
+set network.clat.proto='none'
+set dropbear.@dropbear[0].PasswordAuth='on'
+set dropbear.@dropbear[0].RootPasswordAuth='on'
+commit
+E
+/etc/init.d/fx-deadman enable; /etc/init.d/fx-hw enable; /etc/init.d/fx-radio enable; /etc/init.d/fx-ledd enable; /etc/init.d/fx-lcdd enable; /etc/init.d/bird disable 2>/dev/null; /etc/init.d/fx-ospf disable 2>/dev/null
+z=$(uci show firewall | sed -n "s/^\(firewall\.@zone\[[0-9]*\]\)\.name=.wan.$/\1/p"); [ -n "$z" ] && { uci add_list $z.network=wwan; uci add_list $z.network=clat; uci commit firewall; }
+# Windows asks for dns.msftncsi.com to decide whether it is online; its IPv6 answer is a private-range address on
+# purpose, which the DNS "rebind" guard would drop (and log, every minute per Windows client).
+uci -q del_list dhcp.@dnsmasq[0].rebind_domain='dns.msftncsi.com'; uci add_list dhcp.@dnsmasq[0].rebind_domain='dns.msftncsi.com'; uci commit dhcp
+exit 0

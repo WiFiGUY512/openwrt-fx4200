@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-usb normal | diag | diagraw | status
+#   normal: USB-C carries network (NCM) + a serial console (ACM): the everyday layout.
+#   diag:   USB-C carries Qualcomm's DIAG port plus the serial console (05c6:9004), for PCAT/QXDM on
+#           a PC. Qualcomm's diag-router (a stock program) connects the modem's diagnostic channel
+#           to it. Never 05c6:900e: that id means "crashed, waiting to give a memory dump" to
+#           Qualcomm's PC tools (QUTS lists the device as CRASHED and sends no DIAG at all).
+#   diagraw: the DIAG port alone under 05c6:900e, for tools of one's own that speak DIAG.
+#           Qualcomm's PC service (QUTS) holds the port under 9004 and lets nothing else open it;
+#           it leaves 900e alone, apart from taking the port for a moment now and then.
+# DIAG can read and WRITE the modem's stored settings: back up before writing anything with it.
+G=/sys/kernel/config/usb_gadget/fx
+[ -d $G ] || { echo "no USB gadget (fx-hw not run?)"; exit 1; }
+cd $G || exit 1
+udc=$(ls /sys/class/udc | head -1)
+unbind() { echo "" > UDC 2>/dev/null; rm -f configs/c.1/ncm.usb0 configs/c.1/acm.GS0 configs/c.1/ffs.diag; }
+stop_diag() {
+	for p in /proc/[0-9]*; do
+		case "$(tr '\0' ' ' < $p/cmdline 2>/dev/null)" in *"/usr/bin/diag-router"*) kill ${p#/proc/} 2>/dev/null;; esac
+	done
+	sleep 1; umount /dev/ffs-diag 2>/dev/null
+}
+case "$1" in
+normal)
+	unbind; stop_diag
+	echo 0x1d6b > idVendor; echo 0x0104 > idProduct
+	echo "ncm+acm" > configs/c.1/strings/0x409/configuration
+	mkdir -p functions/ncm.usb0 functions/acm.GS0
+	ln -s functions/ncm.usb0 configs/c.1/; ln -s functions/acm.GS0 configs/c.1/
+	echo $udc > UDC && echo "USB: network + serial";;
+diag|diagraw)
+	[ -x /usr/bin/diag-router ] || { echo "diag-router missing"; exit 1; }
+	unbind; stop_diag
+	if [ "$1" = diagraw ]; then pid=0x900e; else pid=0x9004; fi
+	echo 0x05c6 > idVendor; echo $pid > idProduct
+	if [ "$1" = diagraw ]; then echo "diag" > configs/c.1/strings/0x409/configuration; else echo "diag+acm" > configs/c.1/strings/0x409/configuration; fi
+	mkdir -p functions/ffs.diag functions/acm.GS0 /dev/ffs-diag
+	mount -t functionfs diag /dev/ffs-diag || { echo "functionfs mount failed"; exit 1; }
+	ln -s functions/ffs.diag configs/c.1/
+	( /usr/sbin/fx-stock /usr/bin/diag-router >/tmp/diag-router.log 2>&1 </dev/null & )
+	i=0; while [ $i -lt 10 ] && [ ! -e /dev/ffs-diag/ep1 ]; do sleep 1; i=$((i+1)); done
+	[ -e /dev/ffs-diag/ep1 ] || { echo "diag-router did not open the USB function (see /tmp/diag-router.log)"; exit 1; }
+	[ "$1" = diagraw ] || ln -s functions/acm.GS0 configs/c.1/
+	echo $udc > UDC && echo "USB: Qualcomm DIAG (05c6:${pid#0x})";;
+status|"")
+	echo "id $(cat idVendor):$(cat idProduct) $(cat configs/c.1/strings/0x409/configuration) udc=$(cat UDC)"
+	ls /dev/ffs-diag 2>/dev/null | tr '\n' ' ';;
+*) echo "usage: fx-usb normal|diag|diagraw|status"; exit 1;;
+esac

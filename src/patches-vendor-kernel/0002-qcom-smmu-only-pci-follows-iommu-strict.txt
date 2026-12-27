@@ -1,0 +1,14 @@
+Replaces 0001 (kernel k4). 0001 answered "use the system default" for every device whose group says
+qcom,iommu-dma = "atomic". With iommu.strict=0 that moved not only the Wi-Fi chip to the flush-queue domain but
+also the NAND controller (1c98000.nand), USB (a600000.dwc3) and the IPA wlan/uc contexts.
+
+On 2026-12-25 (about 1:50 AM Central) the router restarted by itself twice in a row; the kept log of the second
+(backup/live/crash-20261225/) shows, 11 s into the start:
+  arm-smmu 15000000.apps-smmu: Unhandled arm-smmu context fault from 1c98000.nand!   FSR = 0x40000402 [TF W SS]
+  kernel BUG at drivers/iommu/arm/arm-smmu/arm-smmu.c:1049
+The first left no log; it came seconds after a settings write to flash. A fault on the flash controller is the one
+place a crash can also cost data, and Qualcomm's drivers were written for the strict mode.
+
+0002: only a PCI device (here the QCN9274 Wi-Fi chip, driven by the open ath12k, which maps and unmaps every
+packet) follows iommu.strict; every other "atomic" device gets IOMMU_DOMAIN_DMA (strict) as Qualcomm shipped it.
+Check after boot: /sys/kernel/iommu_groups/*/type : the 0000:01:00.0 group DMA-FQ, the nand group DMA.

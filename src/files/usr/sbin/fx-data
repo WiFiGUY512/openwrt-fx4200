@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Our own writable /data, seeded once from the stock data volume (read-only), so nothing we run writes into stock's.
+[ -e /data/.fx-seeded ] && exit 0
+grep -q " /data " /proc/mounts && umount /data
+mkdir -p /data /mnt/usrfs
+grep -q " /mnt/usrfs " /proc/mounts || mount -t ubifs -o ro ubi0:usrfs /mnt/usrfs || exit 1
+for d in persist vendor/wifi vendor/ipq vendor/tzstorage time misc tombstones; do
+	[ -e /mnt/usrfs/$d ] || continue
+	mkdir -p /data/$(dirname $d); cp -a /mnt/usrfs/$d /data/$(dirname $d)/
+done
+mkdir -p /data/persist/rfs /data/persist/hlos_rfs/shared /data/tombstones/modem /data/time /data/misc /data/vendor/wifi
+umount /mnt/usrfs
+touch /data/.fx-seeded; sync

@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# qmicli (OpenWrt's libqmi, kept apart under /opt/qmi so its glib does not replace the stock one) talking to the modem over QRTR.
+exec env LD_LIBRARY_PATH=/opt/qmi/usr/lib:/opt/qmi/lib /opt/qmi/usr/bin/qmicli -d qrtr://${FXQMI_NODE:-3} "$@"

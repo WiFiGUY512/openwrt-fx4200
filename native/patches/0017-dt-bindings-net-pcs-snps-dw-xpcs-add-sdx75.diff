@@ -1,0 +1,69 @@
+--- a/Documentation/devicetree/bindings/net/pcs/snps,dw-xpcs.yaml
++++ b/Documentation/devicetree/bindings/net/pcs/snps,dw-xpcs.yaml
+@@ -41,6 +41,12 @@
+         const: snps,dw-xpcs-gen5-10g
+       - description: Synopsys DesignWare XPCS with Consumer Gen5 12G PMA
+         const: snps,dw-xpcs-gen5-12g
++      - description:
++          Synopsys DesignWare XPCS in the Qualcomm EMAC wrapper of the SDX75,
++          with the Qualcomm SGMII PHY. The wrapper maps the CSRs of the PCS
++          and of the two vendor-specific MMDs in a layout of its own, one
++          CSR per 32-bit word.
++        const: qcom,sdx75-xpcs
+ 
+   reg:
+     items:
+@@ -98,10 +104,36 @@
+           - enum: [core, pad]
+           - const: pad
+ 
++  power-domains:
++    maxItems: 1
++
+ required:
+   - compatible
+   - reg
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sdx75-xpcs
++    then:
++      properties:
++        reg-names: false
++        reg-io-width: false
++        clocks:
++          maxItems: 1
++        clock-names:
++          items:
++            - const: csr
++      required:
++        - clocks
++        - clock-names
++        - power-domains
++    else:
++      properties:
++        power-domains: false
++
+ additionalProperties: false
+ 
+ examples:
+@@ -133,4 +165,16 @@
+         clock-names = "core", "pad";
+       };
+     };
++  - |
++    #include <dt-bindings/clock/qcom,sdx75-gcc.h>
++
++    ethernet-pcs@23054000 {
++      compatible = "qcom,sdx75-xpcs";
++      reg = <0x23054000 0x5100>;
++
++      clocks = <&gcc GCC_EMAC0_SLV_AHB_CLK>;
++      clock-names = "csr";
++
++      power-domains = <&gcc GCC_EMAC0_GDSC>;
++    };
+ ...

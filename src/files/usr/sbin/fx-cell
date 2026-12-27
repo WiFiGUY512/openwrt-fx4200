@@ -1,0 +1,429 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-cell: the cellular modem's steps, each one alone.
+#   status                      the SIM, carrier, signal, what is being done and what failed last, as JSON.
+#                               No number that names the SIM or the modem.
+# and for /lib/netifd/proto/qrtr.sh, NAME being the interface:
+#   ready NAME [APN]            the modem is up, its SIM open and a carrier has let it on (the PIN is in $FXCELL_PIN)
+#   link DEV [4|6|46]           the data path's network device is there, and has IPv6 only where that is asked for
+#   bind NAME 4|6               a data client on that path for that family; prints its number
+#   session NAME APN CID4 CID6  start a session for each family that has a number (else -), and stay while they last
+#   started NAME APN CID4 CID6  wait for them, and keep what the carrier gave. One family is enough.
+#   close NAME                  let go of all of it
+# A step that fails prints one line: a word for programs, uqmi's where it has one, then why in plain words. The line is
+# kept for status, and logged. Every wait has a limit, and says what it waits for and for how long.
+Q=/usr/sbin/fx-qmi
+OPT=${FXCELL_QMI:-/opt/qmi}
+DIR=/var/run/fx-cell
+MODEM_WAIT=${FXCELL_MODEM_WAIT:-120}	# seconds: for the modem to answer,
+SIM_WAIT=${FXCELL_SIM_WAIT:-30}		# its SIM to be read,
+NET_WAIT=${FXCELL_NET_WAIT:-120}	# a carrier to let it on,
+DENY_WAIT=${FXCELL_DENY_WAIT:-30}	# a carrier that says no to stay with that,
+CALL_WAIT=${FXCELL_CALL_WAIT:-60}	# the carrier to give internet,
+ASK_WAIT=${FXCELL_ASK_WAIT:-15}		# and any one question to the modem
+AGAIN_WAIT=${FXCELL_AGAIN_WAIT:-15}	# seconds a refused SIM gets to do better once the radio was turned off and on
+XLAT_MTU=1400	# the largest IPv4 packet that passes where the modem turns IPv4 into IPv6 (its address is then 192.0.0.x),
+V6_MTU=1420	# and the largest IPv6 one on a connection of IPv6 alone. Measured on T-Mobile, whose modem says 1500:
+		# what is larger is lost without a word. The interface's own "mtu" goes before both.
+
+log() { logger -t fx-cell "$1" 2>/dev/null; }
+fail() {
+	# Called wrongly, by hand say, is no news of the modem.
+	[ "$1" = USAGE ] || {
+		rm -f /var/run/fx-cell/now
+		echo "$(date +%s) $1 $2" > "$DIR/last"
+		log "failed, $1: $2"
+	}
+	echo "$1 $2"; exit 1
+}
+# doing says what is waited for, once each time it changes.
+doing() {
+	[ "$(cat "$DIR/now" 2>/dev/null)" = "$1" ] && return
+	echo "$1" > "$DIR/now"; log "$1"
+}
+number() { case $1 in ''|*[!0-9]*) fail USAGE "fx-cell was given no session number";; esac; }
+quoted() { sed -n "s/.*$1: *'\([^']*\)'.*/\1/p" | head -1; }
+up() { cut -d. -f1 /proc/uptime; }	# seconds; the clock may jump when it is set
+said() { sed -n 's/^error: *//p' | head -1; }
+
+# ask puts one question to the modem, and prints what it says. One that gets no answer is ended, with 137.
+ask() {
+	local p k rc
+	$Q "$@" 2>&1 </dev/null & p=$!
+	{ sleep "$ASK_WAIT"; kill -9 $p; } >/dev/null 2>&1 & k=$!
+	wait $p 2>/dev/null; rc=$?
+	kill $k 2>/dev/null
+	return $rc
+}
+why_not() {	# rc output: why a question failed
+	[ "$1" = 137 ] && { echo "the modem gave no answer in $ASK_WAIT s"; return; }
+	local w=$(echo "$2" | said); echo "the modem says ${w:-no, without a reason}"
+}
+
+proxy_runs() {
+	local p
+	for p in /proc/[0-9]*/comm; do [ "$(cat "$p" 2>/dev/null)" = qmi-proxy ] && return 0; done
+	return 1
+}
+
+# sim says how the SIM in use stands: one word, and the PIN tries it has left. The SIM in use is the one the modem
+# names as primary, in either slot; with none named, the first SIM application there is.
+sim() {
+	ask --uim-get-card-status | awk -F"'" '
+		/Primary GW:.*slot/ { ws = $2; wa = $4 }
+		/^Slot \[/ { s = $0; gsub(/[^0-9]/, "", s); a = 0 }
+		/Card state:/ && $2 == "present" { card = 1 }
+		/Application \[/ { a = $0; gsub(/[^0-9]/, "", a) }
+		/Application type:/ { type[s, a] = $2 }
+		/Application state:/ { state[s, a] = $2; if (!fs && type[s, a] ~ /^u?sim /) { fs = s; fa = a } }
+		/PIN1 retries:/ { left[s, a] = $2 }
+		END {
+			if (!((ws, wa) in state)) { ws = fs; wa = fa }
+			x = state[ws, wa]
+			if (x == "ready") w = "ready"
+			else if (x == "pin1-or-upin-pin-required") w = "pin"
+			else if (x ~ /^puk1/ || x == "pin1-blocked") w = "puk"
+			else if (x == "illegal") w = "refused"		# by the carrier: not active, or not its own
+			else if (x == "check-personalization-state") w = "locked"	# the modem to a carrier
+			else w = card ? "starting" : "none"
+			print w, left[ws, wa]
+		}'
+}
+
+signal() {	# how well a carrier is heard, in words
+	local v=$(ask --nas-get-signal-info | sed -n "s/.*RSRP: *'\(-*[0-9]*\)[0-9.]* dBm'.*/\1/p" | sort -n | tail -1)
+	if [ -z "$v" ]; then echo "no signal is heard: check the antennas and the place"
+	elif [ "$v" -lt -115 ]; then echo "the signal is very weak, $v dBm: try another place"
+	elif [ "$v" -lt -105 ]; then echo "the signal is weak, $v dBm"
+	else echo "the signal is good enough, $v dBm"; fi
+}
+
+# radio_again turns the radio off and on: a refusal stays in the modem until then, and it asks for a connection anew.
+radio_again() {
+	ask --dms-set-operating-mode=low-power >/dev/null
+	sleep 3
+	[ -z "$1" ] || join_with "$1"
+	ask --dms-set-operating-mode=online >/dev/null
+	sleep 2
+}
+# joins_with says which APN the modem names when it joins a network (its profile 1), which is not the session's.
+joins_with() { ask --wds-get-profile-list=3gpp | awk -F"'" '/\[[0-9]+\]/ { p = /\[1\]/ } p && /APN:/ { print $2; exit }'; }
+
+join_with() { ask --wds-modify-profile="3gpp,1,apn=$1,pdp-type=IPV4V6" >/dev/null || log "the modem would not keep the APN \"$1\" for joining the network"; }
+
+# registration says how it stands, and logs each change with the network it is about: the first seconds tell the most.
+registration() {
+	local out=$(ask --nas-get-serving-system) line
+	state=$(echo "$out" | quoted "Registration state")
+	line="$state, $(echo "$out" | sed -n "s/.*\[0\]: '\([^']*\)'.*/\1/p" | head -1) $(echo "$out" | quoted MCC)-$(echo "$out" | quoted MNC)"
+	[ "$line" = "$seen" ] || { seen=$line; log "registration: $line"; }
+}
+
+ready() {
+	local i=0 m s sent denied= state= seen= again= apn=$2 had
+	doing "waiting for the modem to answer (up to $MODEM_WAIT s)"
+	while :; do
+		m=$(ask --dms-get-operating-mode | quoted Mode)
+		[ "$m" = online ] && break
+		[ -n "$m" ] && {
+			# The radio is still off: the best moment to see to the APN, before any network has heard of the SIM.
+			[ -n "$apn" ] && had=$(joins_with) && [ -n "$had" ] && [ "$had" != "$apn" ] && {
+				log "the modem joined networks with the APN \"$had\": set to \"$apn\", before the radio is turned on"
+				join_with "$apn"
+			}
+			ask --dms-set-operating-mode=online >/dev/null
+		}
+		[ $i -ge "$MODEM_WAIT" ] && {
+			[ -n "$m" ] && fail NO_DEVICE "the modem answers but stays in the mode \"$m\" after $MODEM_WAIT s: restart it (fx-modem restart)"
+			s=$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)
+			fail NO_DEVICE "the modem did not answer in $MODEM_WAIT s; its processor is ${s:-not there}: restart it (fx-modem restart)"
+		}
+		sleep 3; i=$((i+3))
+	done
+	# The modem joins with an APN of its own keeping, here another carrier's from the factory. It is put right once
+	# (the modem keeps it), before anything is made of a refusal that may come from it.
+	[ -n "$apn" ] && {
+		had=$(joins_with)
+		[ -n "$had" ] && [ "$had" != "$apn" ] && {
+			log "the modem joined networks with the APN \"$had\": set to \"$apn\", and the radio turned off and on"
+			radio_again "$apn"; again=$(up)
+		}
+	}
+	i=0; doing "waiting for the SIM to be read (up to $SIM_WAIT s)"
+	while :; do
+		s=$(sim)
+		case ${s% *} in
+		ready) break;;
+		puk) fail PUK_NEEDED "the SIM is locked after wrong PINs: put it in a phone and unlock it with its PUK, which the carrier has";;
+		refused) refused;;
+		pin)
+			# Once: just after a right PIN the modem may still ask for it.
+			if [ -z "$sent" ]; then
+				[ -n "$FXCELL_PIN" ] || fail PIN_NOT_SPECIFIED "the SIM asks for its PIN, and none is set"
+				# Never the last tries, nor where they are not told: the PIN would lock.
+				s=${s#* }
+				[ "${s:-0}" -ge 3 ] || fail PIN_TRIES_BELOW_LIMIT "the SIM has ${s:-an unknown number of} PIN tries left, so none is used here: put it in a phone and enter its PIN there"
+				ask --uim-verify-pin="PIN1,$FXCELL_PIN" >/dev/null || fail PIN_FAILED "the SIM did not take the PIN that is set; it is not tried again until another is"
+				sent=1
+			fi;;
+		esac
+		[ $i -ge "$SIM_WAIT" ] && case ${s% *} in
+			locked) fail SIM_LOCKED_TO_CARRIER "the modem is locked to another carrier than the SIM's: that carrier can unlock it";;
+			none) fail SIM_NOT_INITIALIZED "there is no SIM in the slot the modem uses";;
+			*) fail SIM_NOT_INITIALIZED "there is a SIM, but the modem could not read it in $SIM_WAIT s: take it out and put it in again";;
+		esac
+		sleep 2; i=$((i+2))
+	done
+	i=0
+	while :; do
+		registration
+		[ "$state" = registered ] && return 0
+		s=$(sim); [ "${s% *}" = refused ] && refused
+		case $state in
+		registration-denied)
+			doing "a carrier says no to the SIM; waiting whether it stays with that ($DENY_WAIT s)"
+			: ${denied:=$i}
+			[ $((i-denied)) -ge "$DENY_WAIT" ] && fail NETWORK_REGISTRATION_FAILED "the carrier refuses the SIM, for $DENY_WAIT s now: ask it whether the SIM is active, and allowed in this device"
+			;;
+		*)
+			denied=
+			doing "waiting for a carrier to let the SIM on (up to $NET_WAIT s)";;
+		esac
+		[ $i -ge "$NET_WAIT" ] && case $state in
+			*searching) fail NETWORK_REGISTRATION_FAILED "no carrier let the SIM on in $NET_WAIT s, and the modem still looks for one; $(signal)";;
+			"") fail NETWORK_REGISTRATION_FAILED "the modem does not say whether a carrier lets it on, after $NET_WAIT s";;
+			*) fail NETWORK_REGISTRATION_FAILED "no carrier let the SIM on in $NET_WAIT s (the modem says: $state); $(signal)";;
+		esac
+		sleep 2; i=$((i+2))
+	done
+}
+# refused: a network said no to the SIM, now or before. The modem then tries no other until its radio was off and on,
+# so that is done once in each try. How soon the next try comes is for whoever makes it.
+refused() {
+	[ -z "$again" ] && {
+		log "a network refused the SIM; the radio is turned off and on for one more try"
+		radio_again; again=$(up); return
+	}
+	[ $(($(up)-again)) -lt "$AGAIN_WAIT" ] && return
+	fail SIM_ILLEGAL_STATE "the carrier refuses this SIM, also after the radio was turned off and on: ask it whether the SIM is active, and allowed in this device"
+}
+
+link() {
+	local dev=${1:-rmnet_data0} w off=1
+	doing "opening the data path to the modem"
+	fx-datapath status >/dev/null 2>&1 || fx-datapath up >/dev/null 2>&1
+	w=$(fx-datapath status 2>&1) || fail NO_DATA_PATH "the data path to the modem did not open, at this step: ${w#FAILED }"
+	[ -d "/sys/class/net/$dev" ] || fail NO_DATA_PATH "the data path is open, but its network device $dev is not there"
+	# The modem says the IPv6 address: the kernel is not to look for a router on it.
+	case $2 in *6*) off=0;; esac
+	echo 0 > "/proc/sys/net/ipv6/conf/$dev/accept_ra" 2>/dev/null
+	echo $off > "/proc/sys/net/ipv6/conf/$dev/disable_ipv6" 2>/dev/null
+	w=$(ip link set rmnet_ipa0 up 2>&1 && ip link set "$dev" up 2>&1) || fail NO_DATA_PATH "the network device $dev could not be turned on: ${w#ip: }"
+}
+
+is_program() { [ -n "$1" ] && grep -q -e "$2" "/proc/$1/cmdline" 2>/dev/null; }	# number words: still running, and that one
+holds() { is_program "$(cat "$DIR/$1/holder" 2>/dev/null)" uim-monitor-slot-status; }
+
+bind() {
+	local cid out rc
+	doing "asking the modem for a data session"
+	proxy_runs || {
+		LD_LIBRARY_PATH=$OPT/usr/lib:$OPT/lib start-stop-daemon -S -b -x "$OPT/usr/libexec/qmi-proxy" -- --no-exit >/dev/null 2>&1
+		sleep 1
+		proxy_runs || fail NO_DEVICE "the program that keeps the line to the modem open (qmi-proxy) does not start"
+	}
+	# The holder: any program that keeps its line to the proxy open. One for both families.
+	holds "$1" || {
+		$Q -p --uim-monitor-slot-status >/dev/null 2>&1 </dev/null &
+		echo $! > "$DIR/$1/holder"
+		sleep 1
+		holds "$1" || fail NO_DEVICE "the line to the modem does not stay open (qmicli over qmi-proxy ended at once)"
+	}
+	out=$(ask -p --wds-bind-mux-data-port="mux-id=1,ep-type=embedded,ep-iface-number=1" --client-no-release-cid); rc=$?
+	[ $rc = 0 ] || fail NO_DATA_PATH "the modem would not tie an IPv$2 session to the data path: $(why_not $rc "$out")"
+	cid=$(echo "$out" | quoted CID)
+	[ -n "$cid" ] || fail NO_DATA_PATH "the modem gave the session no number"
+	# Without this the modem refuses IPv6 (InvalidIpFamilyPreference). Not the end here: the start says why, if it matters.
+	out=$(ask -p --client-cid="$cid" --client-no-release-cid --wds-set-ip-family="$2"); rc=$?
+	[ $rc = 0 ] || log "the session could not be set to IPv$2: $(why_not $rc "$out")"
+	echo "$cid"
+}
+
+session() {
+	local f=$DIR/$1 apn=$2 v cid all= p k
+	for v in 4 6; do
+		cid=$3; shift
+		[ "$cid" = - ] && continue
+		number "$cid"
+		$Q -p --client-cid="$cid" --client-no-release-cid --wds-start-network="${apn:+apn=$apn,}ip-type=$v" --wds-follow-network \
+			> "$f/session$v" 2>&1 </dev/null &
+		p=$!; echo $p > "$f/pid$v"; all="$all $p"
+	done
+	# netifd's signal goes on to each qmicli, which then stops its session itself.
+	# One that hangs, as with a modem that never answers, is ended for it.
+	trap 'kill $all 2>/dev/null; { sleep 3; kill -9 $all 2>/dev/null; } & k=$!; wait $all; kill $k 2>/dev/null; exit 0' TERM INT HUP
+	while :; do
+		for v in 4 6; do
+			[ -e "$f/pid$v" ] || continue
+			is_program "$(cat "$f/pid$v")" start-network && continue
+			rm -f "/var/run/fx-cell/${f##*/}/pid$v"
+			# Ended: netifd is to start it all again. Refused: the other may do, and with none left this stays
+			# until told to go, as netifd would try again at once.
+			grep -q "Network started" "$f/session$v" 2>/dev/null && { log "the IPv$v session ended"; kill $all 2>/dev/null; exit 1; }
+		done
+		sleep 3 & wait $!
+	done
+}
+
+refusal() {	# family file APN: what a refused call says, in words
+	local apn=${3:+the APN \"$3\"} r=$(sed -n 's/^verbose call end reason[^]]*\] *//p' "$2" | head -1)
+	apn=${apn:-the APN the carrier chose}
+	case $r in
+	unknown-apn) echo "the carrier does not know $apn: check it with the carrier";;
+	ipv6-only-allowed) echo "the carrier gives only IPv6 on $apn";;
+	ipv4-only-allowed) echo "the carrier gives only IPv4 on $apn";;
+	unknown-pdp) echo "the carrier gives no IPv$1 on $apn";;
+	operator-determined-barring|option-unsubscribed) echo "the carrier does not allow internet on this SIM's plan with $apn: ask it";;
+	authentication-failed) echo "the carrier wants a user name and password for $apn, which cannot be set here yet";;
+	insufficient-resources|network-failure|option-temporarily-out-of-order) echo "the carrier's network cannot give internet just now ($r): it may pass by itself";;
+	*) echo "the carrier refused to give internet on $apn: ${r:-$(said < "$2")}";;
+	esac
+}
+
+# family_up says how the session of one family does: 0 it is up, 1 not yet, 2 refused.
+family_up() {
+	grep -q "Network started" "$1" 2>/dev/null && return 0
+	grep -q "^error:" "$1" 2>/dev/null && return 2
+	return 1
+}
+given() { sed -n "s/^ *$2: \([0-9a-fA-F.:/]*\) *$/\1/p" "$1" | head -1; }
+
+started() {
+	local n=$1 f=$DIR/$1 apn=$2 c4=$3 c6=$4 i=0 v cid rc wait one why4= why6= up= a m mtu= ADDR= ADDR6= GW6=
+	[ "$c4" = - ] || number "$c4"
+	[ "$c6" = - ] || number "$c6"
+	doing "asking the carrier for internet (up to $CALL_WAIT s)"
+	# Once one family is up the other has a third of the time left to follow.
+	while :; do
+		wait=; one=
+		for v in 4 6; do
+			eval "cid=\$c$v"; [ "$cid" = - ] && continue
+			family_up "$f/session$v"; case $? in 0) one=1;; 1) wait="$wait $v";; esac
+		done
+		[ -z "$wait" ] && break
+		[ -n "$one" ] && : ${m:=$((i+CALL_WAIT/3))}
+		[ $i -ge "${m:-$CALL_WAIT}" ] || [ $i -ge "$CALL_WAIT" ] && break
+		sleep 1; i=$((i+1))
+	done
+	sleep 1	# the reason comes just after the error
+	: > "$f/settings.new"
+	for v in 4 6; do
+		eval "cid=\$c$v"; [ "$cid" = - ] && continue
+		family_up "$f/session$v"; rc=$?
+		if [ $rc = 2 ]; then eval "why$v=\$(refusal $v \"\$f/session$v\" \"\$apn\")"; continue; fi
+		if [ $rc = 1 ]; then
+			eval "why$v=\"neither the modem nor the carrier answered in $i s\""
+			drop "$n" $v; continue
+		fi
+		ask -p --client-cid="$cid" --client-no-release-cid --wds-get-current-settings > "$f/given$v"; rc=$?
+		if [ $rc != 0 ]; then
+			eval "why$v=\"it started, but its address could not be asked for: \$(why_not $rc \"\$(cat \"\$f/given$v\")\")\""
+			drop "$n" $v; continue
+		fi
+		a=$(given "$f/given$v" "IPv$v address")
+		[ -n "$a" ] || { eval "why$v=\"it started, but the carrier gave no address\""; drop "$n" $v; continue; }
+		up="$up $v"
+		m=$(given "$f/given$v" MTU); [ -n "$m" ] && { [ -z "$mtu" ] || [ "$m" -lt "$mtu" ]; } && mtu=$m
+		if [ $v = 4 ]; then
+			printf "ADDR='%s'\nDNS1='%s'\nDNS2='%s'\n" "$a" "$(given "$f/given4" "IPv4 primary DNS")" "$(given "$f/given4" "IPv4 secondary DNS")"
+		else
+			printf "ADDR6='%s'\nLEN6='%s'\nGW6='%s'\nDNS61='%s'\nDNS62='%s'\n" "${a%/*}" "${a#*/}" "$(given "$f/given6" "IPv6 gateway address")" \
+				"$(given "$f/given6" "IPv6 primary DNS")" "$(given "$f/given6" "IPv6 secondary DNS")"
+		fi >> "$f/settings.new"
+	done
+	[ -n "$up" ] || {
+		if [ -z "$why4" ] || [ -z "$why6" ]; then
+			[ -n "$why4" ] && v="IPv4 (the only one asked for): $why4" || v="IPv6 (the only one asked for): $why6"
+		elif [ "$why4" = "$why6" ]; then v="IPv4 and IPv6: $why4"
+		else v="IPv4: $why4; IPv6: $why6"; fi
+		fail CALL_FAILED "$v"
+	}
+	m=
+	case $(sed -n "s/^ADDR='\(.*\)'/\1/p" "$f/settings.new") in 192.0.0.*) m=$XLAT_MTU;; "") m=$V6_MTU;; esac
+	[ -n "$m" ] && [ "${mtu:-1500}" -gt "$m" ] && mtu=$m
+	printf "MTU='%s'\n" "$mtu" >> "$f/settings.new"
+	mv "$f/settings.new" "$f/settings"
+	rm -f /var/run/fx-cell/now /var/run/fx-cell/last
+	v="connected with IPv$(echo $up | sed 's/ / and IPv/')"
+	[ -n "$why4" ] && v="$v only; no IPv4: $why4"
+	[ -n "$why6" ] && v="$v only; no IPv6: $why6"
+	echo "$v" > "$f/families"; log "$v"
+}
+
+drop() {	# NAME family: end one session that is of no use
+	local p=$(cat "$DIR/$1/pid$2" 2>/dev/null)
+	# Its file goes first, or its end would be taken for the connection's.
+	rm -f "/var/run/fx-cell/$1/pid$2"
+	is_program "$p" start-network && { kill "$p"; sleep 1; is_program "$p" start-network && kill -9 "$p"; }
+	return 0
+}
+
+close() {
+	local f
+	# Only the holder made here: the number may be another program's by now.
+	holds "$1" && kill "$(cat "$DIR/$1/holder")"
+	# What the steps above made, by name, and nothing else.
+	for f in holder pid4 pid6 session4 session6 given4 given6 settings.new settings families; do rm -f "/var/run/fx-cell/$1/$f"; done
+	rm -f /var/run/fx-cell/now
+}
+
+status() {
+	local s g r n v reg open x at code
+	. /usr/share/libubox/jshn.sh
+	s=$(ask --nas-get-serving-system); g=$(ask --nas-get-signal-info)
+	reg=$(echo "$s" | quoted "Registration state"); x=$(sim)
+	json_init
+	json_add_string sim "${x% *}"
+	json_add_string registration "$reg"
+	# Whose network, and whether it is the SIM's own, mean something only once it lets the SIM on.
+	[ "$reg" = registered ] && {
+		json_add_string carrier "$(echo "$s" | quoted Description)"
+		json_add_string roaming "$(echo "$s" | quoted "Roaming status")"
+	}
+	for r in LTE 5G; do
+		open=
+		for n in RSRP RSRQ SNR; do
+			v=$(echo "$g" | sed -n "/^$r:/,/^[^[:space:]]*:\$/{s/.*$n: *'\(-*[0-9.]*\) d.*/\1/p}" | head -1)
+			[ -n "$v" ] || continue
+			[ -n "$open" ] || { json_add_object "$(echo $r | tr A-Z a-z)"; open=1; }
+			json_add_string "$(echo $n | tr A-Z a-z)" "$v"
+		done
+		[ -n "$open" ] && json_close_object
+	done
+	json_add_string data_path "$(fx-datapath status 2>&1)"
+	for v in "$DIR"/*/families; do [ -s "$v" ] && json_add_string connection "$(cat "$v")"; done
+	[ -s "$DIR/watch" ] && json_add_string retry "$(cat "$DIR/watch")"
+	[ -s "$DIR/now" ] && json_add_string doing "$(cat "$DIR/now")"
+	# What failed last, until a session starts.
+	[ -s "$DIR/last" ] && {
+		read -r at code v < "$DIR/last"
+		json_add_object why
+		json_add_string code "$code"
+		json_add_string says "$v"
+		json_add_int ago $(($(date +%s)-at))
+		json_close_object
+	}
+	json_dump
+}
+
+mkdir -p "$DIR"
+c=$1; [ $# -gt 0 ] && shift
+case $c in
+ready|bind|session|started|close)
+	# An interface's name, and never a path.
+	case $1 in ''|*[!A-Za-z0-9_]*) fail USAGE "fx-cell $c needs the name of an interface";; esac
+	 mkdir -p "$DIR/$1"; $c "$@";;
+link|status) $c "$@";;
+*) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

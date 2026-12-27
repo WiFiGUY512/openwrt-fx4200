@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# First-boot RAM disk for the FX4200 on a mainline kernel. No serial port on this unit: everything worth knowing
+# is written to the kernel log at a high priority, which the ramoops console keeps (16 KB) and the vendor kernel
+# shows after the restart under /sys/fs/pstore. Changes nothing on flash. Restarts by itself.
+say() { echo "<2>fxnative: $*" > /dev/kmsg; [ -c /dev/pmsg0 ] && echo "fxnative: $*" > /dev/pmsg0; }   # pmsg: kept whatever the console level is
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mount -t debugfs none /sys/kernel/debug 2>/dev/null          # for the list of drivers still waiting, below
+say "init reached, $(sed 's/ (.*//' /proc/version), up $(cut -d. -f1 /proc/uptime)s"
+hold=120; for w in $(cat /proc/cmdline); do case $w in fxhold=*) hold=${w#fxhold=};; esac; done
+say "cpus $(grep -c ^processor /proc/cpuinfo) mem $(sed -n 's/MemTotal: *//p' /proc/meminfo)"
+sleep 8          # late probes: PCIe link training, NAND scan
+say "mtd $(grep -c '^mtd' /proc/mtd 2>/dev/null) parts; first: $(sed -n 2p /proc/mtd 2>/dev/null)"
+for d in /sys/bus/pci/devices/*; do [ -e $d/vendor ] && say "pci ${d##*/} $(cat $d/vendor):$(cat $d/device) drv=$(basename "$(readlink $d/driver 2>/dev/null)")"; done
+[ -d /sys/bus/pci/devices ] || say "pci: no bus"
+for n in /sys/class/net/*; do say "net ${n##*/} $(cat $n/address 2>/dev/null) $(cat $n/operstate 2>/dev/null)"; done
+for z in /sys/class/thermal/thermal_zone*; do t="$t $(cat $z/type 2>/dev/null)=$(cat $z/temp 2>/dev/null)"; done; say "temps$t"
+say "udc $(ls /sys/class/udc 2>/dev/null) wdt $(ls /sys/class/watchdog 2>/dev/null) hyp $(cat /sys/hypervisor/type 2>/dev/null) cpufreq $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null)"
+say "deferred: $(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n' ';' | cut -c1-400)"
+# USB network to the PC (NCM), so that a second look is possible while it holds
+mount -t configfs none /sys/kernel/config 2>/dev/null && {
+	G=/sys/kernel/config/usb_gadget/fx; mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ncm.usb0
+	echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct; echo "FX4200 native test" > $G/strings/0x409/product
+	ln -s $G/functions/ncm.usb0 $G/configs/c.1/ 2>/dev/null
+	u=$(ls /sys/class/udc 2>/dev/null | head -1); [ -n "$u" ] && echo $u > $G/UDC && ifconfig usb0 192.168.143.1 netmask 255.255.255.0 up && say "usb network up on $u"
+}
+# The hypervisor's watchdog (the only one Linux has here): armed now, fed while we hold. If the restart below
+# does not work, or anything hangs from here on, it restarts the unit within its timeout (32 s at most).
+if [ -c /dev/watchdog ] && [ -w /dev/watchdog ]; then
+	exec 3> /dev/watchdog
+	say "watchdog armed"
+else
+	say "no watchdog device"
+fi
+say "holding ${hold}s, then restart"
+t=0
+while [ $t -lt $hold ]; do
+	sleep 10; t=$((t + 10))
+	[ -c /dev/watchdog ] && echo . >&3 2>/dev/null
+done
+say "restart now"; sync
+reboot -f

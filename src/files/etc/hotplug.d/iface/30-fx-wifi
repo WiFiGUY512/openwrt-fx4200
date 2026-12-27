@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# A network restart or reload takes Qualcomm's Wi-Fi interfaces down (or drops them from the LAN bridge) and
+# nothing in OpenWrt brings them back, because netifd does not manage these radios. When the LAN comes up
+# after the boot bring-up has finished, put Wi-Fi back.
+[ "$ACTION" = ifup ] && [ "$INTERFACE" = lan ] || exit 0
+[ -e /etc/fx/radio-off ] && exit 0
+grep -q "fx-up done" /tmp/fx-up.log 2>/dev/null || exit 0     # still booting: fx-up does it
+[ -e /tmp/fx-starting ] && exit 0
+(
+	mkdir /tmp/fx-wifi-heal.lock 2>/dev/null || exit 0
+	trap 'rmdir /tmp/fx-wifi-heal.lock' EXIT
+	sleep 3     # let a restart finish its "wifi down"
+	ok=1
+	for a in ath0 ath1; do
+		[ "$(cat /sys/class/net/$a/carrier 2>/dev/null)" = 1 ] || ok=0
+	done
+	[ $ok = 1 ] && /usr/sbin/fx-wifi-bridge
+	[ $ok = 1 ] || { logger -t fx-wifi "network came back without Wi-Fi: starting it again"; /usr/sbin/fx-wifi-up >/tmp/fx-wifi-heal.log 2>&1; }
+) </dev/null >/dev/null 2>&1 &
+exit 0

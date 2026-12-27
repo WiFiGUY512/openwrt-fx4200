@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Attach Qualcomm's Wi-Fi interfaces to their bridges.   fx-wifi-bridge [interface ...]
+# Which bridge: the "network" of the wifi-iface whose "ifname" is this interface (wireless config);
+# network "lan" is br-lan, any other name N is br-N (made by fx-tunnels). No entry means lan.
+# Client frames arrive tagged VLAN 1 while Qualcomm's hardware fast path (IPA) carries that radio, and
+# untagged when it does not; which one changes with the band, the client and radio restarts (seen
+# 2026-12-24: bridging only athN.1 left 2.4 GHz with no traffic). So each bridge filters VLANs and each
+# Wi-Fi port takes VLAN 1 both ways: untagged frames in are put in VLAN 1, tagged frames are accepted,
+# and frames go out tagged, which is what the fast path wants.
+# On the open driver (ath12k, no fast path) frames are plain: VLAN 1 in and out untagged.
+bridge_of() {
+	s=$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.ifname='$1'$/\1/p" | head -1)
+	n=$([ -n "$s" ] && uci -q get wireless.$s.network); n=${n:-lan}
+	[ "$n" = lan ] && echo br-lan || echo br-$n
+}
+T=; [ -d /sys/module/ath12k ] && T=untagged
+[ $# -gt 0 ] || set -- $(ls /sys/class/net | grep -E '^ath[0-9]+$')
+for a in "$@"; do
+	[ -d /sys/class/net/$a ] || continue
+	b=$(bridge_of $a); [ -d /sys/class/net/$b ] || continue
+	ip link set $b type bridge vlan_filtering 1
+	[ -d /sys/class/net/$a.1 ] && ip link del $a.1 2>/dev/null
+	ip link set $a master $b
+	bridge vlan del dev $a vid 1 2>/dev/null
+	bridge vlan add dev $a vid 1 pvid $T
+done
+/usr/sbin/fx-tune
+exit 0

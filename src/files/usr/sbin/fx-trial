@@ -1,0 +1,249 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-trial: a recorder for a trial run in the gateway seat. It reads and measures; it changes no setting.
+#   fx-trial arm [STARTS] [ipa] | disarm | status | run | snap TAG | net TAG | ipa TAG
+# "arm" is for a number of starts (2 unless given): after the last recorded one it disarms itself, so a recorder
+# that was forgotten does not measure, write to flash and run speed tests at every start for ever.
+# While armed (/etc/fx/trial-armed) "run" (started at boot by /etc/init.d/fx-trial) waits until the gateway
+# settings are applied, then keeps a record in /etc/fx/trial/<start time>/ (flash: it survives a restart):
+#   counters   every 5 s: bytes, packets, errors and drops of the cellular and uplink devices
+#   events     every change: the "internet works" verdict, addresses, the default route, the core answering
+#   cell       every 60 s: fx-cell status       radio   every 60 s: signal, band, cell, carrier bundling
+#   sys        every 60 s: temperatures, load, memory, connections tracked, the firewall's counters
+#   snap.*     the whole picture at a moment     net.*   pings (by size too), names, route, download and upload
+#   why.*      when there is no internet after a while: everything that could say why
+#   ipa.*      the packet engine's own tables and registers (for the driver work): only with "arm ... ipa", by hand,
+#              and when there is no internet. The driver prints several of these tables into the KERNEL LOG and not
+#              into the file, about 3,000 lines at once, which pushes everything earlier out of the kernel's buffer;
+#              so the kernel log as it was is saved first (ipa.*/kernel-before).
+#   log        the system log from the start (capped); it becomes log.masked when the run ends
+#   The registers (fx-trial ipa TAG regs) are read by hand only, at the very end: not while the house depends on it.
+# Nothing is asked of the modem while a connection attempt or a check of it is under way, never two at once.
+# No number that names the SIM or the modem is written (they are masked on the way to the file).
+T=/etc/fx/trial; A=/etc/fx/trial-armed; B=/etc/fx/gateway-before
+CELL=${FXTRIAL_DEV:-rmnet_data0}; DEVS="$CELL rmnet_ipa0 clat0 eth1 br-lan"
+MAXMIN=${FXTRIAL_MAX:-150}          # minutes one run records
+KEEP=8                              # runs kept
+DOWN=${FXTRIAL_DOWN:-https://speed.cloudflare.com/__down?bytes=50000000}
+UP=${FXTRIAL_UP:-https://speed.cloudflare.com/__up}
+P4="1.1.1.1 8.8.8.8"; P6="2606:4700:4700::1111 2001:4860:4860::8888"
+Q=/usr/sbin/fx-qmi; IPA=/sys/kernel/debug/ipa; IPC=/sys/kernel/debug/ipc_logging
+now() { date +%s; }
+up() { cut -d. -f1 /proc/uptime; }
+cs() { local a b; IFS=' .' read a b _ < /proc/uptime; echo "$a$b"; }       # hundredths of a second since boot
+mask() { sed -E 's/((imei|imsi|iccid|msisdn|meid|esn|phone|number)[a-z_ -]*[:=]+ *[^0-9A-Za-z]?)[0-9A-Fa-f]{6,}/\1<hidden>/gI; s/\b[0-9]{14,20}\b/<hidden>/g'; }
+ev() { echo "$(now) $(up) $1" >> $D/events; }
+# lim SECONDS command...: this BusyBox has no "timeout"
+lim() {
+	local s=$1 p w r; shift
+	"$@" & p=$!
+	( sleep $s; kill $p 2>/dev/null; sleep 1; kill -9 $p 2>/dev/null ) >/dev/null 2>&1 & w=$!
+	wait $p; r=$?; kill $w 2>/dev/null; return $r
+}
+st() { cat /sys/class/net/$1/statistics/$2 2>/dev/null || echo -; }
+counters() {
+	local l="$(now)" d
+	for d in $DEVS; do [ -d /sys/class/net/$d ] && l="$l | $d $(st $d rx_bytes) $(st $d tx_bytes) $(st $d rx_packets) $(st $d tx_packets) $(st $d rx_errors) $(st $d tx_errors) $(st $d rx_dropped) $(st $d tx_dropped)"; done
+	echo "$l" >> $D/counters
+}
+busy() { pgrep -f 'fx-cellcheck run' >/dev/null || pgrep -f 'fx-cell (ready|bind|started) ' >/dev/null; }
+verdict() { cut -d' ' -f2 /var/run/fx-cell/verdict 2>/dev/null; }
+# what changed since the last look, one line each
+changes() {
+	local v a r c
+	v=$(cut -d' ' -f2- /var/run/fx-cell/verdict 2>/dev/null); [ "$v" = "$Lv" ] || { ev "verdict: ${v:-none}"; Lv=$v; }
+	a=$(ip -o addr show dev $CELL 2>/dev/null | awk '{print $3,$4}' | grep -v fe80 | tr '\n' ' '; ip -o -4 addr show dev clat0 2>/dev/null | awk '{print "clat0",$4}')
+	[ "$a" = "$La" ] || { ev "cellular addresses: ${a:-none}"; La=$a; }
+	r=$(ip route show default | tr '\n' ';'; ip -6 route show default | cut -d' ' -f1-5 | tr '\n' ';'); [ "$r" = "$Lr" ] || { ev "default routes: ${r:-none}"; Lr=$r; }
+	c=no; ping -c1 -W1 $PEER >/dev/null 2>&1 && c=yes; [ "$c" = "$Lc" ] || { ev "core $PEER answers: $c"; Lc=$c; }
+	c=$(cat /var/run/fx-cell/now 2>/dev/null); [ "$c" = "$Ln" ] || { [ -n "$c" ] && ev "cellular is: $c"; Ln=$c; }
+	c=$(cat /var/run/fx-cell/last 2>/dev/null); [ "$c" = "$Ll" ] || { [ -n "$c" ] && ev "cellular failed: $c"; Ll=$c; }
+}
+pingline() {	# family target size count -> "target size: loss% avg ms"
+	local o; o=$(ping -$1 -c $4 -W 2 -s $3 $2 2>&1)
+	echo "$2 size $3: $(echo "$o" | sed -n 's/.* \([0-9]*%\) packet loss.*/\1 lost/p') $(echo "$o" | sed -n 's/.*= [0-9.]*\/\([0-9.]*\)\/.*/avg \1 ms/p')"
+}
+sys() {
+	{ echo "== $(now) up $(up) load $(cut -d' ' -f1-3 /proc/loadavg) free $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB tracked $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"
+	  for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type 2>/dev/null)=$(cat $z/temp 2>/dev/null)"; done | tr '\n' ' '; echo
+	  nft list chain inet fw4 fx_noleak 2>/dev/null | sed -n 's/.*oifname \("[^"]*"\).*packets \([0-9]*\).*/noleak \1 \2/p' | tr '\n' ' '
+	  nft list ruleset 2>/dev/null | grep -c maxseg | sed 's/^/mss rules /'
+	  echo "ping: $(pingline 4 $PEER 56 2); $(pingline 4 1.1.1.1 56 3); $(pingline 6 2606:4700:4700::1111 56 3)"
+	} >> $D/sys 2>&1
+}
+cellq() {	# the modem's own words; left out while a connection attempt or a check is under way
+	busy && { echo "== $(now) skipped: a connection attempt or check is under way" >> $D/cell; return; }
+	echo "$(now) $(lim 25 /usr/sbin/fx-cell status 2>&1 | tr '\n' ' ')" | mask >> $D/cell
+	busy && return
+	{ echo "== $(now)"
+	  for q in --nas-get-signal-info --nas-get-serving-system --nas-get-system-info --nas-get-rf-band-info --nas-get-lte-cphy-ca-info --nas-get-cell-location-info; do
+		echo "-- $q"; lim 12 $Q $q 2>&1
+	  done; } | mask >> $D/radio
+}
+snap() {
+	{ echo "== $1 at $(date) up $(up)"
+	  echo "-- addresses"; ip addr
+	  echo "-- routes"; ip route; ip -6 route
+	  echo "-- rules"; ip rule; ip -6 rule
+	  echo "-- neighbours"; ip neigh
+	  for i in wwan clat core lan; do echo "-- netifd $i"; ifstatus $i 2>&1; done
+	  echo "-- /var/run/fx-cell"; for f in $(find /var/run/fx-cell -type f 2>/dev/null); do echo "[$f]"; cat $f; done
+	  echo "-- data path"; cat /var/run/fx-datapath 2>/dev/null
+	  echo "-- names"; cat /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null
+	  echo "-- gateway"; /usr/sbin/fx-gateway status 2>&1; /usr/sbin/fx-gateway-auto status 2>&1
+	  echo "-- firewall counters"; nft list ruleset 2>/dev/null | grep counter | cut -c1-200
+	  echo "-- links"; ip -s link show dev $CELL 2>&1; ip -s link show dev clat0 2>&1; ip -s link show dev eth1; ethtool eth1 2>/dev/null | grep -E 'Speed|Duplex|Link'
+	  echo "-- battery"; lim 10 /usr/sbin/fx-battery 2>&1
+	  echo "-- cellular log"; logread 2>/dev/null | grep -E 'fx-cell|fx-clat|fx-cellwatch|fx-datapath|netifd|fx-gateway' | tail -150
+	  echo "-- kernel"; dmesg | tail -120
+	} 2>&1 | mask > $D/snap.$1
+}
+fetch() {	# family seconds url [post file] -> kbit/s over the cellular device's own counter (other traffic counts in)
+	local f=$1 s=$2 u=$3 k=rx_bytes a b t0 t1
+	[ -n "$4" ] && k=tx_bytes
+	local n=0 t2
+	a=$(st $CELL $k); t0=$(cs); t1=$t0
+	# one file after another until the time is up (the source gives 50 MB at most); one that ends at once has failed
+	while [ $((t1 - t0)) -lt $((s * 100)) ]; do
+		t2=$t1
+		if [ -n "$4" ]; then lim $s uclient-fetch -$f -q --no-check-certificate --post-file=$4 -O /dev/null "$u" >/dev/null 2>&1
+		else lim $s uclient-fetch -$f -q --no-check-certificate -O /dev/null "$u" >/dev/null 2>&1; fi
+		t1=$(cs); n=$((n + 1))
+		[ $((t1 - t2)) -lt 30 ] && break
+	done
+	b=$(st $CELL $k)
+	[ "$t1" -gt "$t0" ] && echo "$(( (b - a) * 8 / (t1 - t0) / 10 )) kbit/s over $(( (t1 - t0) / 10 )) tenths of a second ($(( (b - a) / 1048576 )) MB, $n fetches)"
+}
+net() {	# TAG [full]
+	{ echo "== $1 at $(date) up $(up), verdict: $(cat /var/run/fx-cell/verdict 2>/dev/null)"
+	  echo "-- pings"; for t in $P4; do pingline 4 $t 56 5; done; for t in $P6; do pingline 6 $t 56 5; done
+	  if [ "$2" = full ]; then
+		echo "-- by size, IPv4 (may be cut in pieces on the way: this ping cannot forbid it)"
+		for s in 1200 1340 1372 1380 1400 1412 1432 1452 1464 1472 1600 2000; do pingline 4 1.1.1.1 $s 3; done
+		echo "-- by size, IPv6"; for s in 1200 1232 1352 1372 1392 1412 1432 1452 1600; do pingline 6 2606:4700:4700::1111 $s 3; done
+		echo "-- names"; for n in downloads.openwrt.org www.google.com example.com ipv4only.arpa; do t0=$(cs); r=$(lim 6 nslookup $n 127.0.0.1 2>&1 | grep -E '^Address' | grep -v '127.0.0.1' | awk '{print $NF}' | tr '\n' ' '); echo "$n: $(( $(cs) - t0 ))0 ms: ${r:-NO ANSWER}"; done
+		echo "-- way out, IPv4"; lim 25 traceroute -n -m 10 -w 2 -q 1 1.1.1.1 2>&1
+		echo "-- way out, IPv6"; lim 25 traceroute -6 -n -m 10 -w 2 -q 1 2606:4700:4700::1111 2>&1
+	  fi
+	  echo "-- download IPv4: $(fetch 4 ${3:-8} "$DOWN")"
+	  echo "-- download IPv6: $(fetch 6 ${3:-8} "$DOWN")"
+	  if [ "$2" = full ]; then
+		echo "-- download IPv6, 4 at once: $( a=$(st $CELL rx_bytes); t0=$(cs); for i in 1 2 3 4; do fetch 6 5 "$DOWN" >/dev/null & done; wait; b=$(st $CELL rx_bytes); t1=$(cs); echo "$(( (b - a) * 8 / (t1 - t0) / 10 )) kbit/s" )"
+		head -c 20000000 /dev/urandom > /tmp/fx-trial.blob 2>/dev/null
+		echo "-- upload IPv4: $(fetch 4 8 "$UP" /tmp/fx-trial.blob)"
+		echo "-- upload IPv6: $(fetch 6 8 "$UP" /tmp/fx-trial.blob)"
+		rm -f /tmp/fx-trial.blob
+	  fi
+	} > $D/net.$1 2>&1
+}
+# The packet engine's debug files, one at a time; the name of the one being read is kept on flash first, so
+# that if reading one ever stops the system it is known which, and it is not read again ($T/ipa-skip).
+ipa() {	# TAG set...
+	local tag=$1 f s; shift
+	[ -e $T/ipa-doing ] && { cat $T/ipa-doing >> $T/ipa-skip; rm -f $T/ipa-doing; }
+	mkdir -p $D/ipa.$tag
+	dmesg > $D/ipa.$tag/kernel-before; sync    # reading the tables floods the kernel log: keep what it held
+	for s in "$@"; do
+		case $s in
+		soft) set_="stats pm_stats hdr proc_ctx ip4_rt ip6_rt ip4_flt ip6_flt msg status_stats hw_type";;
+		regs) set_="gen_reg ep_reg";;
+		esac
+		for f in $set_; do
+			grep -qx "$f" $T/ipa-skip 2>/dev/null && continue
+			[ -r $IPA/$f ] || continue
+			echo $f > $T/ipa-doing; sync
+			[ $f = ep_reg ] && echo -1 > $IPA/ep_reg 2>/dev/null      # which endpoints the file prints: all of them
+			lim 6 cat $IPA/$f > $D/ipa.$tag/$f 2>&1
+			rm -f $T/ipa-doing
+		done
+	done
+	dmesg | tail -500 > $D/ipa.$tag/kernel          # the header, route and filter tables are printed there, not into the files
+	for f in ipa ipa_low ipa_regs gsi qmi_interface qrtr_3 rmnet glink_smem; do
+		[ -r $IPC/$f/log ] && lim 6 cat $IPC/$f/log 2>/dev/null | tail -c 300000 > $D/ipa.$tag/ipc.$f
+	done
+	sync
+}
+why() {
+	snap why$1
+	{ echo "== why $1 at $(date) up $(up)"
+	  echo "-- cell history"; tail -60 /etc/fx/cell-history 2>/dev/null
+	  echo "-- data path"; /usr/sbin/fx-datapath status 2>&1
+	  busy || { for q in --uim-get-card-status --nas-get-serving-system --nas-get-home-network --wds-get-packet-service-status --wda-get-data-format; do echo "-- $q"; lim 12 $Q $q 2>&1; done; }
+	  echo "-- remote processors"; for r in /sys/class/remoteproc/*; do echo "$(cat $r/name) $(cat $r/state)"; done
+	  echo "-- system log"; logread 2>/dev/null | tail -400
+	  echo "-- kernel"; dmesg | tail -300
+	} 2>&1 | mask > $D/why.$1
+	ipa why$1 soft
+}
+bg() {	# NAME command...: in the background, and not again while the last one of that name still runs
+	local n=$1; shift
+	[ -e /tmp/fx-trial.$n ] && return
+	( touch /tmp/fx-trial.$n; "$@"; rm -f /tmp/fx-trial.$n ) >/dev/null 2>&1 </dev/null &
+}
+# the system log is kept as it comes while a run lasts; masked when the run ends, and at the next start if it was cut short
+masklogs() { local l; for l in $T/20*/log; do [ -f "$l" ] && { mask < "$l" > "$l.masked" && rm -f "$l"; }; done; }
+record() {
+	masklogs
+	D=$T/$(date +%Y%m%d-%H%M%S); mkdir -p $D
+	ls -d $T/20* 2>/dev/null | sort | head -n -$KEEP | while read o; do rm -rf "$o"; done
+	. /etc/fx/gateway.conf
+	rm -f /tmp/fx-trial.*
+	Lv=-; La=-; Lr=-; Lc=-; Ln=; Ll=
+	IPAFIRST=; grep -qw ipa $A 2>/dev/null && IPAFIRST="; $0 into $D ipa first soft"
+	ev "recording starts; power-on was $(up) s ago; kernel $(uname -r); slot $(sed -n 's/.*root=ubi[0-9]*:rootfs_\([ab]\).*/\1/p' /proc/cmdline)"
+	kill $(cat /tmp/fx-trial.logpid 2>/dev/null) 2>/dev/null
+	logread -f > $D/log 2>/dev/null </dev/null & LOGP=$!; echo $LOGP > /tmp/fx-trial.logpid
+	snap start
+	t=0; yes=; noyes=0; lastfull=0
+	while [ -e $A ] && [ -d $B ] && [ $t -lt $((MAXMIN * 60)) ]; do
+		counters; changes
+		[ $((t % 60)) = 0 ] && { bg sys sys; bg cellq cellq; }
+		[ $((t % 60)) = 0 ] && [ "$(wc -c < $D/log 2>/dev/null || echo 0)" -gt 8000000 ] && kill $LOGP 2>/dev/null
+		if [ "$(verdict)" = yes ]; then
+			noyes=0
+			if [ -z "$yes" ]; then
+				yes=$t; ev "first 'internet works: yes', $(up) s after power-on"
+				bg first sh -c "$0 into $D snap first; $0 into $D net first full 6$IPAFIRST"
+			fi
+			e=$((t - yes))
+			if [ $e -gt 0 ] && [ $((e % 600)) = 0 ]; then n=$((e / 60)); bg at sh -c "$0 into $D net at${n}min '' 4; $0 into $D snap at${n}min"; fi
+			[ $e = 1500 ] && bg late sh -c "$0 into $D net late full 6"
+		else
+			noyes=$((noyes + 5))
+			if [ -z "$yes" ]; then
+				[ $noyes = 240 ] && bg why $0 into $D why 4min
+				[ $noyes = 1200 ] && bg why $0 into $D why 20min
+			else
+				[ $noyes = 60 ] && bg why $0 into $D why lost$t
+			fi
+		fi
+		sleep 5; t=$((t + 5))
+	done
+	snap end; ev "recording ends"
+	kill $LOGP 2>/dev/null
+	masklogs
+	sync
+}
+case "$1" in
+arm) n=2; ipa=; shift; for w in "$@"; do case "$w" in ipa) ipa=" ipa";; *[!0-9]*|"") echo "arm [STARTS] [ipa]"; exit 1;; *) n=$w;; esac; done
+	[ "$n" -ge 1 ] || { echo "arm: at least 1 start"; exit 1; }
+	mkdir -p $T; echo "$n$ipa" > $A; /etc/init.d/fx-trial enable; /etc/init.d/fx-trial restart
+	echo "armed for $n start(s)${ipa:+, with the packet engine's tables}: recording starts when the gateway settings are applied";;
+disarm) rm -f $A; kill $(cat /tmp/fx-trial.logpid 2>/dev/null) 2>/dev/null; /etc/init.d/fx-trial stop; /etc/init.d/fx-trial disable; echo "not armed";;
+status) [ -e $A ] && echo "armed, starts still to record and options: $(cat $A)" || echo "not armed"; ls -d $T/20* 2>/dev/null | tail -3; d=$(ls -d $T/20* 2>/dev/null | tail -1); [ -n "$d" ] && { ls $d | tr '\n' ' '; echo; tail -6 $d/events; };;
+run)
+	while [ -e $A ]; do
+		if [ -d $B ]; then      # one run per stay in the seat and start
+			read n opt < $A; case "$n" in ''|*[!0-9]*) n=1;; esac      # starts still to record (a flag without a number: this one)
+			[ $n -ge 1 ] || { rm -f $A; /etc/init.d/fx-trial disable; break; }
+			echo "$((n - 1))${opt:+ $opt}" > $A; sync
+			record
+			[ $n -le 1 ] && { rm -f $A; /etc/init.d/fx-trial disable; break; }      # that was the last: nothing runs at the next start
+			while [ -e $A ] && [ -d $B ]; do sleep 30; done
+		else sleep 10; fi
+	done;;
+into) D=$2; . /etc/fx/gateway.conf; c=$3; shift 3; $c "$@"; sync;;          # one piece of a run, into its folder
+snap|net|ipa|why) D=$T/hand-$(date +%Y%m%d-%H%M%S); mkdir -p $D; . /etc/fx/gateway.conf; c=$1; shift; $c "$@"; echo $D; ls $D;;
+*) echo "usage: fx-trial arm [STARTS] [ipa] | disarm | status | run | snap TAG | net TAG [full] | ipa TAG soft|regs | why TAG"; exit 1;;
+esac

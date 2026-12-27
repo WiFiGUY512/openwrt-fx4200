@@ -1,0 +1,71 @@
+Subject: [PATCH 9/26] dt-bindings: phy: qcom,sa8775p-dwmac-sgmii-phy: Add SDX75
+
+The SDX75 has the same SGMII PHY block for its two Ethernet MACs as the
+SA8775P, with a newer generation of the PLL, TX and RX register sets.
+It takes the same clock and supplies. Add a compatible for it.
+
+The clock controller of the SDX75 takes the RX and TX clocks of the PHY
+as inputs of the muxes that feed the MAC and the PCS, so the PHY is also
+a clock provider there.
+
+There is no fallback to the SA8775P compatible: the init sequences
+differ.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/qcom,sa8775p-dwmac-sgmii-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,sa8775p-dwmac-sgmii-phy.yaml
+--- a/Documentation/devicetree/bindings/phy/qcom,sa8775p-dwmac-sgmii-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,sa8775p-dwmac-sgmii-phy.yaml
+@@ -20,7 +20,9 @@
+           - enum:
+               - qcom,qcs8300-dwmac-sgmii-phy
+           - const: qcom,sa8775p-dwmac-sgmii-phy
+-      - const: qcom,sa8775p-dwmac-sgmii-phy
++      - enum:
++          - qcom,sa8775p-dwmac-sgmii-phy
++          - qcom,sdx75-dwmac-sgmii-phy
+ 
+   reg:
+     items:
+@@ -39,6 +41,16 @@
+   "#phy-cells":
+     const: 0
+ 
++  "#clock-cells":
++    const: 1
++
++  clock-output-names:
++    items:
++      - description: RX clock
++      - description: TX clock
++      - description: MAC RX clock
++      - description: MAC TX clock
++
+ required:
+   - compatible
+   - reg
+@@ -46,6 +58,21 @@
+   - clocks
+   - clock-names
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sdx75-dwmac-sgmii-phy
++    then:
++      required:
++        - "#clock-cells"
++        - clock-output-names
++    else:
++      properties:
++        "#clock-cells": false
++        clock-output-names: false
++
+ additionalProperties: false
+ 
+ examples:

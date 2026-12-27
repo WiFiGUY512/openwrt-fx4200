@@ -1,0 +1,15 @@
+{
+	"luci-app-fx-sms": {
+		"description": "Read the text messages the SIM and the modem hold, and send one",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-sms show": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-sms send *": [ "exec" ]
+			}
+		}
+	}
+}

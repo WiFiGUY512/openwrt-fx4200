@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Packet handling: by default one core takes every packet and is the ceiling (measured 2026-12-24:
+# Wi-Fi 500/390 Mbps on one core, 720/800 on four). Let all four cores share receive work.
+# The cellular data device (rmnet_data0) is not there yet at start-up: /etc/hotplug.d/net/20-fx-rps does it when
+# it appears.
+for d in ath0 ath1 ath0.1 ath1.1 wifi0 wifi1 eth0 eth1 eth2 eth3 rmnet_ipa0; do
+	for q in /sys/class/net/$d/queues/rx-*; do [ -e $q/rps_cpus ] && echo f > $q/rps_cpus 2>/dev/null; done
+done
+# CPU sleep: left as the kernel starts it (qcom_lpm sleep_disabled=1, cores only in WFI). Measured 2026-12-25
+# with it on: cores spend ~90 % of idle time in silver-c4, but a ping over the LAN goes from 1 ms to 8-9 ms
+# (also with only silver-c3, and with the cluster states off), Wi-Fi download from 480 to 311 Mbps, and the
+# temperatures do not move. So no gain on mains. On battery it may add run time: unmeasured (this unit has no
+# current sensor; it takes a timed run on the battery).
+# Interrupts: everything lands on core 0 by default. Spread them by name (measured 2026-12-24 on the vendor
+# driver: 5 GHz 160 MHz went from ~720/800 to ~1040/900+ Mbps). One line per kind: "name pattern|core masks".
+# More than one mask (commas) = the interrupts of that name take them in turn. Names differ per driver: the vendor
+# Wi-Fi driver calls its data interrupts pci*_wlan_grp_dp_*, the open ath12k driver DP_EXT_IRQ.
+# Not listed = left on core 0 (control interrupts, the LAN ports).
+IRQS="
+eth1|8
+pci*_wlan_grp_dp_*|2,4
+DP_EXT_IRQ|2,4
+"
+while read irq rest; do
+	irq=${irq%:}; name=${rest##* }
+	for l in $IRQS; do
+		pat=${l%%|*}
+		case "$name" in $pat) ;; *) continue;; esac
+		k=$(echo "$pat" | tr -c 'A-Za-z0-9' _); eval "c=\${c_$k:-0}"; eval "c_$k=$((c+1))"
+		set -- $(echo "${l#*|}" | tr , ' '); shift $((c % $#))
+		echo $1 > /proc/irq/$irq/smp_affinity 2>/dev/null
+		break
+	done
+done < /proc/interrupts
+exit 0

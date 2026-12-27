@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Cellular WAN, written for a SIM the network accepts. UNTESTED past registration: both test SIMs were refused (2026-12-23).
+# Radio on, automatic network; once registered, start a data session over QMI and put the address on rmnet_data0.
+A=/usr/sbin/fx-at; Q=/usr/sbin/fx-qmi
+$A ATE0 AT+CFUN=1 AT+COPS=0 >/dev/null 2>&1
+i=0; reg=0
+while [ $i -lt ${FXWWAN_WAIT:-180} ]; do
+	$A AT+CEREG? AT+C5GREG? 2>/dev/null | grep -qE "^\+C(5G|E)REG: [0-9],[15]" && { reg=1; break; }
+	sleep 10; i=$((i+10))
+done
+[ $reg = 1 ] || { echo "fx-wwan-up: not registered ($($A AT+CEER 2>/dev/null | grep CEER))"; exit 1; }
+[ -d /sys/module/rmnet_core ] || insmod /lib/modules/rmnet_core.ko 2>/dev/null
+[ -d /sys/class/net/rmnet_data0 ] || ip link add link rmnet_ipa0 name rmnet_data0 type rmnet mux_id 1
+ip link set rmnet_ipa0 up; ip link set rmnet_data0 up
+apn=$($A AT+CGDCONT? 2>/dev/null | sed -n 's/^+CGDCONT: 1,"[^"]*","\([^"]*\)".*/\1/p')
+$Q --wds-bind-mux-data-port="mux-id=1,ep-type=embedded,ep-iface-number=1" --client-no-release-cid > /tmp/fx-wds.txt 2>&1
+cid=$(sed -n "s/.*CID: '\([0-9]*\)'.*/\1/p" /tmp/fx-wds.txt | head -1)
+$Q --wds-start-network="apn=$apn,ip-type=4" --client-cid=$cid --client-no-release-cid >> /tmp/fx-wds.txt 2>&1 || { echo "fx-wwan-up: data session refused"; exit 1; }
+$Q --wds-get-current-settings --client-cid=$cid --client-no-release-cid > /tmp/fx-wds-settings.txt 2>&1
+ip4=$(sed -n "s/.*IPv4 address: \(.*\)/\1/p" /tmp/fx-wds-settings.txt); gw=$(sed -n "s/.*IPv4 gateway address: \(.*\)/\1/p" /tmp/fx-wds-settings.txt)
+mtu=$(sed -n "s/.*MTU: \(.*\)/\1/p" /tmp/fx-wds-settings.txt)
+[ -n "$ip4" ] || { echo "fx-wwan-up: no address"; exit 1; }
+ip addr flush dev rmnet_data0; ip addr add $ip4/32 dev rmnet_data0
+[ -n "$mtu" ] && ip link set rmnet_data0 mtu $mtu
+ip route replace default dev rmnet_data0 metric 20
+sed -n "s/.*IPv4 \(primary\|secondary\) DNS: \(.*\)/nameserver \2/p" /tmp/fx-wds-settings.txt > /tmp/resolv.conf.d/resolv.conf.wwan 2>/dev/null
+echo "fx-wwan-up: up $ip4 via rmnet_data0 (gw $gw)"

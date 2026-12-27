@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+
+. /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+
+sdx75_setup_interfaces()
+{
+	local board="$1"
+
+	case "$board" in
+	inseego,fx4200)
+		# All four ports are LAN: the WAN of this unit is the cellular modem.
+		# Not yet seen on hardware. The two 2.5G MACs are built into the kernel
+		# and the two 1G chips (RTL8168H on PCIe) have their driver as a module,
+		# so the 2.5G ports should come first; where the MACs do not start, the
+		# 1G ports are eth0 and eth1 and the other two names stay empty.
+		ucidef_set_interface_lan "eth0 eth1 eth2 eth3"
+		;;
+	*)
+		echo "Unsupported hardware. Network interfaces not initialized"
+		;;
+	esac
+}
+
+board_config_update
+board=$(board_name)
+sdx75_setup_interfaces $board
+board_config_flush
+
+exit 0

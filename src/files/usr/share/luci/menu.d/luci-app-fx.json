@@ -1,0 +1,8 @@
+{
+	"admin/status/cellular": {
+		"title": "Cellular",
+		"order": 2,
+		"action": { "type": "view", "path": "fx/cellular" },
+		"depends": { "acl": [ "luci-app-fx" ] }
+	}
+}

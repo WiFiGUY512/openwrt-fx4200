@@ -1,0 +1,61 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-datapath: make the cellular data path between the modem and this processor known to both sides. Stock leaves this
+# to Qualcomm's netmgrd; without it the modem answers "Internal" when a data session is tied to rmnet_data0.
+#   fx-datapath up       do the steps (safe to repeat; needed again after the modem restarts)
+#   fx-datapath status   say where it stands, one line
+# Each step that fails says which one and why, in plain words, on one line: "fx-datapath: FAILED <step>: <why>".
+# The same line is kept in /var/run/fx-datapath (first word ok or failed), for fx-cell and the screen.
+Q=/usr/sbin/fx-qmi; S=/var/run/fx-datapath
+MUX=${FXDP_MUX:-1}; DEV=${FXDP_DEV:-rmnet_data0}; PHY=rmnet_ipa0
+WAIT=${FXDP_WAIT:-60}		# seconds to wait for the modem to answer at all
+# What the modem is asked for: plain IP packets, several to a block (QMAP), as stock's netmgr_config.xml has it.
+FORMAT="link-layer-protocol=raw-ip,ul-protocol=qmap,dl-protocol=qmap,dl-datagram-max-size=8192,dl-max-datagrams=10"
+
+say() { echo "$1 $2" > $S; echo "fx-datapath: $2"; logger -t fx-datapath "$2" 2>/dev/null; }
+fail() { say failed "FAILED $1: $2"; exit 1; }
+# qmi STEP ARGS: one question to the modem, ended after 15 s if it does not answer.
+qmi() {
+	local step=$1 out=/tmp/fx-datapath.$$ p i=0; shift
+	$Q "$@" > $out 2>&1 </dev/null & p=$!
+	while kill -0 $p 2>/dev/null; do
+		[ $i -ge 15 ] && { kill -9 $p 2>/dev/null; rm -f $out; fail "$step" "the modem gave no answer in 15 s (is it running? fx-modem status)"; }
+		sleep 1; i=$((i+1))
+	done
+	wait $p || { local why=$(sed -n 's/^error: *//p' $out | head -1); rm -f $out; fail "$step" "${why:-qmicli ended with an error}"; }
+	cat $out; rm -f $out
+}
+
+up() {
+	local i=0 st info EPID RX TX
+	[ -d /sys/class/net/$PHY ] || fail "find $PHY" "no such network device: Qualcomm's packet engine (IPA) is not loaded (fx-ipa-up)"
+	st=$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)
+	[ "$st" = running ] || fail "check the modem" "it is not running (state: ${st:-unknown}); start it with fx-modem-up"
+	while ! $Q --dms-get-operating-mode >/dev/null 2>&1 </dev/null; do
+		[ $i -ge $WAIT ] && fail "talk to the modem" "no answer over QMI in $WAIT s, though it is running"
+		sleep 3; i=$((i+3))
+	done
+	info=$(/usr/sbin/fx-rmnet info $PHY 2>&1) || fail "ask the packet engine for its pipes" "${info#fx-rmnet: }"
+	eval "$info"
+	qmi "tell the modem which pipes carry data (DPM open port, endpoint $EPID, pipes $RX/$TX)" \
+		--dpm-open-port="hw-data-ep-type=embedded,hw-data-ep-iface-number=$EPID,hw-data-rx-id=$RX,hw-data-tx-id=$TX" >/dev/null
+	qmi "agree the packet format with the modem (WDA)" --wda-set-data-format="$FORMAT,ep-type=embedded,ep-iface-number=$EPID" >/dev/null
+	info=$(/usr/sbin/fx-rmnet setup $PHY $MUX $DEV 2>&1) || fail "open the pipes on this side" "${info#fx-rmnet: }"
+	# The session's own network device on top of the shared one (kernel module rmnet_core, session number = mux id).
+	[ -d /sys/module/rmnet_core ] || insmod /lib/modules/rmnet_core.ko 2>/dev/null
+	[ -d /sys/module/rmnet_core ] || fail "load the session driver" "/lib/modules/rmnet_core.ko is missing or does not load on this kernel (see dmesg)"
+	[ -d /sys/class/net/$DEV ] || info=$(ip link add link $PHY name $DEV type rmnet mux_id $MUX 2>&1) || fail "make the network device $DEV" "${info:-ip link add refused it}"
+	# Grouped packets from the modem are taken apart by rmnet (1) and its own commands acted on (2). Without this only
+	# the first packet of each group arrives: pings and uploads work, downloads crawl.
+	info=$(/usr/sbin/fx-rmnet flags $PHY $DEV 3 2>&1) || fail "tell $DEV to take grouped packets apart" "${info#fx-rmnet: }"
+	echo "EPID=$EPID" > $S.ep
+	case "$info" in *already*) info=" (pipes were open already)";; *) info=;; esac
+	say ok "ready: endpoint $EPID, pipes $RX/$TX, session $MUX = $DEV$info"
+}
+
+case "$1" in
+up) up;;
+status) [ -s $S ] && { cut -d' ' -f2- $S; grep -q '^ok ' $S; exit; }; echo "not set up yet (fx-datapath up)"; exit 1;;
+*) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

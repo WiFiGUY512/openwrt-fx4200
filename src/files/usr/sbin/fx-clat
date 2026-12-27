@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-clat: IPv4 over an IPv6-only cellular connection (464XLAT, the router's half: "CLAT"). Some carriers (T-Mobile)
+# give the SIM IPv6 only; IPv4 traffic is rewritten to IPv6 here and back to IPv4 in the carrier's network.
+# The rewriting is done by Jool (open source, kernel modules /lib/modules/jool) in a small network namespace.
+#   fx-clat up DEV ADDR6 [PLAT]   DEV: the IPv6 connection's device (rmnet_data0); ADDR6: an IPv6 address of the
+#                                 connection's own /64 to use for the rewritten traffic; PLAT: the carrier's
+#                                 translator prefix (default 64:ff9b::/96, the well-known one)
+#   fx-clat down
+#   fx-clat status                one line; exit 0 when up
+# After "up" the router has an IPv4 way out: device clat0, address 192.0.0.4, gateway 192.0.0.1.
+# Each failing step says which one and why: "fx-clat: FAILED <step>: <why>"; the line is kept in /var/run/fx-clat.
+S=/var/run/fx-clat; NS=clat; I=fxclat
+V4=192.0.0.4; GW4=192.0.0.1			# RFC 7335's block for exactly this
+T6=fd00:c1a7::1; N6=fd00:c1a7::2		# between the router and the namespace, never leaves the box
+J=/usr/bin/jool_siit
+
+say() { echo "$1 $2" > $S; echo "fx-clat: $2"; logger -t fx-clat "$2" 2>/dev/null; }
+fail() { down quiet; say failed "FAILED $1: $2"; exit 1; }
+run() { local step=$1 out; shift; out=$("$@" 2>&1) || fail "$step" "${out:-the command gave no reason}"; }
+
+down() {
+	ip netns pids $NS 2>/dev/null | xargs -r kill 2>/dev/null
+	ip netns exec $NS $J instance remove $I >/dev/null 2>&1
+	ip link del clat0 2>/dev/null
+	ip netns del $NS 2>/dev/null
+	[ -n "$A6" ] || A6=$(sed -n 's/^ADDR6=//p' $S.conf 2>/dev/null)
+	[ -n "$A6" ] && ip -6 route del $A6/128 2>/dev/null
+	rm -f $S.conf
+	[ "$1" = quiet ] || say down "down"
+}
+
+up() {
+	local dev=$1 plat=${3:-64:ff9b::/96} m mtu; A6=$2
+	[ -n "$dev" ] && [ -n "$A6" ] || { echo "usage: fx-clat up DEV ADDR6 [PLAT]"; exit 1; }
+	[ -d /sys/class/net/$dev ] || fail "find the IPv6 connection" "there is no network device $dev"
+	for m in jool_common jool_siit; do
+		[ -d /sys/module/$m ] || insmod /lib/modules/jool/$m.ko 2>/dev/null
+		[ -d /sys/module/$m ] || fail "load the translator" "/lib/modules/jool/$m.ko is missing or does not load on this kernel (see dmesg)"
+	done
+	[ -x $J ] || fail "find the translator's tool" "$J is not there"
+	down quiet
+	mtu=$(cat /sys/class/net/$dev/mtu); mtu=$((mtu - 28))		# an IPv6 header is 20 bytes longer, 8 more if cut in pieces
+	run "make the namespace" ip netns add $NS
+	run "make the link into the namespace" ip link add clat0 mtu $mtu type veth peer name clat1 mtu $mtu netns $NS
+	run "address the router's end" ip addr add $V4/29 dev clat0
+	echo 0 > /proc/sys/net/ipv6/conf/clat0/accept_dad 2>/dev/null
+	run "address the router's end (IPv6)" ip -6 addr add $T6/64 dev clat0
+	run "turn the router's end on" ip link set clat0 up
+	ip netns exec $NS sh -c "echo 0 > /proc/sys/net/ipv6/conf/clat1/accept_dad; echo 1 > /proc/sys/net/ipv4/ip_forward; echo 1 > /proc/sys/net/ipv6/conf/all/forwarding"
+	run "address the namespace's end" ip netns exec $NS ip addr add $GW4/29 dev clat1
+	run "address the namespace's end (IPv6)" ip netns exec $NS ip -6 addr add $N6/64 dev clat1
+	run "turn the namespace's end on" ip netns exec $NS ip link set clat1 up
+	ip netns exec $NS ip link set lo up
+	run "route IPv6 out of the namespace" ip netns exec $NS ip -6 route add default via $T6 dev clat1
+	run "start the translator" ip netns exec $NS $J instance add $I --netfilter --pool6 $plat
+	# Jool cuts IPv6 packets to 1280 bytes unless told what the connection carries.
+	run "tell the translator the packet size" ip netns exec $NS $J -i $I global update lowest-ipv6-mtu $((mtu + 28))
+	run "tell the translator its addresses" ip netns exec $NS $J -i $I eamt add $V4 $A6
+	# Answers from the carrier come to ADDR6: hand them to the namespace.
+	run "route the answers to the translator" ip -6 route replace $A6/128 via $N6 dev clat0
+	echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+	echo 1 > /proc/sys/net/ipv6/conf/$dev/proxy_ndp 2>/dev/null; ip -6 neigh replace proxy $A6 dev $dev 2>/dev/null
+	printf "DEV=%s\nADDR6=%s\nPLAT=%s\n" "$dev" "$A6" "$plat" > $S.conf
+	say ok "up: IPv4 leaves by clat0 ($V4, gateway $GW4, MTU $mtu), rewritten to $A6 towards $plat on $dev"
+}
+
+case "$1" in
+up) shift; up "$@";;
+down) down;;
+status) [ -s $S ] && { cut -d' ' -f2- $S; grep -q '^ok ' $S; exit; }; echo "down"; exit 1;;
+*) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

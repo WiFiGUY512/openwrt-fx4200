@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Run a stock (Qualcomm) program with the stock C and compiler runtime libraries it was built against.
+# With OpenWrt's own copies several of them crash (ipacm, qseecomd, ubiattach).
+L=/opt/fx/slib
+exec $L/libc.so --library-path $L:/usr/lib:/lib:/usr/local/lib:/opt/nvtl/lib "$@"

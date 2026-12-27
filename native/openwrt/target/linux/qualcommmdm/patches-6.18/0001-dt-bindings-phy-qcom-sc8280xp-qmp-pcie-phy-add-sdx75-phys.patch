@@ -1,0 +1,43 @@
+Subject: [PATCH 1/26] dt-bindings: phy: qcom,sc8280xp-qmp-pcie-phy: Add SDX75 PHYs
+
+The SDX75 has three PCIe PHYs: a two-lane Gen4 PHY and a two-lane and
+a one-lane Gen3 PHY. Add a compatible for each.
+
+The Gen4 PHY takes the five clocks of the other Gen4 PHYs. The two Gen3
+PHYs also need the pipediv2 clock.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+
+ 1 file changed, 6 insertions(+), 0 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-pcie-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-pcie-phy.yaml
+--- a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-pcie-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-pcie-phy.yaml
+@@ -29,6 +29,9 @@
+       - qcom,sdm845-qmp-pcie-phy
+       - qcom,sdx55-qmp-pcie-phy
+       - qcom,sdx65-qmp-gen4x2-pcie-phy
++      - qcom,sdx75-qmp-gen3x1-pcie-phy
++      - qcom,sdx75-qmp-gen3x2-pcie-phy
++      - qcom,sdx75-qmp-gen4x2-pcie-phy
+       - qcom,sm8150-qmp-gen3x1-pcie-phy
+       - qcom,sm8150-qmp-gen3x2-pcie-phy
+       - qcom,sm8250-qmp-gen3x1-pcie-phy
+@@ -161,6 +164,7 @@
+               - qcom,sdm845-qhp-pcie-phy
+               - qcom,sdm845-qmp-pcie-phy
+               - qcom,sdx55-qmp-pcie-phy
++              - qcom,sdx75-qmp-gen4x2-pcie-phy
+               - qcom,sm8150-qmp-gen3x1-pcie-phy
+               - qcom,sm8150-qmp-gen3x2-pcie-phy
+               - qcom,sm8250-qmp-gen3x1-pcie-phy
+@@ -192,6 +196,8 @@
+               - qcom,sc8280xp-qmp-gen3x1-pcie-phy
+               - qcom,sc8280xp-qmp-gen3x2-pcie-phy
+               - qcom,sc8280xp-qmp-gen3x4-pcie-phy
++              - qcom,sdx75-qmp-gen3x1-pcie-phy
++              - qcom,sdx75-qmp-gen3x2-pcie-phy
+               - qcom,x1e80100-qmp-gen3x2-pcie-phy
+               - qcom,x1e80100-qmp-gen4x2-pcie-phy
+               - qcom,x1e80100-qmp-gen4x4-pcie-phy

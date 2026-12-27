@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Front screen status pages (256 x 32, drawn by fx-lcd). The DISPLAY button switches the screen on and off;
+# it also goes off by itself after FXLCD_ON seconds (default 600) to spare the panel.
+# Only this script may run fx-lcd: the Inseego kernel driver locks up for good on overlapping or odd-sized updates.
+ON=/sys/bus/spi/devices/spi0.0/on
+S=/tmp/fx-lcd-state
+echo "on $(cut -d. -f1 /proc/uptime)" > $S
+# Button watcher: one key-press event = toggle.
+( while :; do
+	/usr/sbin/fx-lcd key || { sleep 5; continue; }
+	read st t < $S
+	if [ "$st" = on ]; then echo "off 0" > $S; else echo "on $(cut -d. -f1 /proc/uptime)" > $S; fi
+  done ) &
+W=$!
+# At a stop the watcher goes, and with it the "fx-lcd key" it waits on (asked for by its parent: BusyBox here has no pkill).
+trap 'k=$(pgrep -P $W 2>/dev/null); kill $W $k 2>/dev/null; exit 0' TERM INT
+. /etc/openwrt_release 2>/dev/null
+# One radio's line: band, channel, clients (ath0 = 2.4 GHz, ath1 = 5 GHz).
+# How many clients a radio has (open driver: asked of the kernel; "Station" lines).
+sta() { iw dev $1 station dump 2>/dev/null | grep -c '^Station'; }
+band() {
+	if [ "$(cat /sys/class/net/$1/carrier 2>/dev/null)" = 1 ]; then
+		ch=$(iw dev $1 info 2>/dev/null | sed -n 's/.*channel \([0-9]*\) .*/\1/p')
+		echo "$2 ch ${ch:-?}: $(sta $1) conn."
+	else echo "$2: off"; fi
+}
+# A count of bytes for the screen: "850 MB", "1.95 GB", "12.4 GB".
+size() { awk -v b="${1:-0}" 'BEGIN { if (b >= 9.995e9) printf "%.1f GB", b / 1e9; else if (b >= 9.995e8) printf "%.2f GB", b / 1e9; else if (b >= 1e6) printf "%.0f MB", b / 1e6; else printf "under 1 MB" }'; }
+shown=; n=0
+while :; do
+	lv2=10; read st t < $S; now=$(cut -d. -f1 /proc/uptime)
+	[ "$st" = on ] && [ $((now - t)) -ge ${FXLCD_ON:-600} ] && { st=off; echo "off 0" > $S; }
+	if [ "$st" != on ]; then
+		[ "$shown" = off ] || { echo "" | /usr/sbin/fx-lcd; /usr/sbin/fx-lcd off 2>/dev/null; shown=off; }
+		sleep 1; continue
+	fi
+	[ "$shown" = on ] || { /usr/sbin/fx-lcd on 2>/dev/null; shown=on; n=0; }
+	case $((n % 7)) in
+	0)	big=OpenWrt; l1="${DISTRIB_RELEASE:-} on FX4200"; l2=$(cat /proc/sys/kernel/hostname);;
+	1)	big=Wi-Fi
+		if [ "$(cat /sys/class/net/ath0/carrier 2>/dev/null)" = 1 ] || [ "$(cat /sys/class/net/ath1/carrier 2>/dev/null)" = 1 ]; then
+			l1=$(uci -q get wireless.@wifi-iface[0].ssid)
+			c=0; for a in ath0 ath1; do c=$((c + $(sta $a))); done
+			l2="$c connected"
+		else l1="off"; l2=""; fi;;
+	2)	big=Wi-Fi
+		l1=$(band ath0 "2.4 GHz"); l2=$(band ath1 "5 GHz"); lv2=15;;
+	3)	big=Internet
+		dev=$(ip -4 route show default 2>/dev/null | sed -n '1s/.* dev \([^ ]*\).*/\1/p')
+		case "$dev" in eth1) l1="Ethernet";; rmnet*|clat0) l1="Cellular";; "") l1="not connected";; *) l1=$dev;; esac
+		l2=; [ -n "$dev" ] && l2=$(ip -4 -o addr show dev $dev 2>/dev/null | sed -n '1s/.* inet \([0-9.]*\).*/\1/p');;
+	4)	big=Cellular
+		read reg tech q < /tmp/fx-cell 2>/dev/null
+		case "$reg" in
+		yes)	[ "$tech" = 5g ] && l1="5G" || l1="LTE"; l2=${q:+$q dBm};;
+		search)	l1="searching"; l2="";;
+		no)	l1="no service"; l2="";;
+		*)	l1="modem off"; l2="";;
+		esac
+		# Once a traffic check has run (fx-cellcheck), its verdict is what matters: show it.
+		if read vt va vw < /var/run/fx-cell/verdict 2>/dev/null; then
+			[ "$va" = yes ] && { l1="Internet works"; l2="${l2:-checked}"; } || { l1="NO internet"; l2=$vw; }
+		fi;;
+	5)	big=Data
+		# what went over the cellular connection, as /usr/sbin/fx-usage counts it (today, the plan month, the allowance)
+		if u=$(/usr/sbin/fx-usage brief 2>/dev/null) && [ -n "$u" ]; then
+			set -- $u; l1="today $(size $1)"
+			[ "$3" = - ] && l2="month $(size $2)" || l2="month $(awk -v b="$2" 'BEGIN { printf "%.1f", b / 1e9 }') of $3 GB"
+		else l1="not counted"; l2=""; fi;;
+	6)	big=Time
+		# the clock, and what keeps it: the time daemon's chosen source (GPS, or a time server), or that it has none yet
+		l1=$(date '+%a %d %b %H:%M'); l2=""
+		if t=$(/usr/bin/chronyc -h /var/run/fx-time/chronyd.sock -n -c tracking 2>/dev/null) && [ -n "$t" ]; then
+			l2=$(echo "$t" | awk -F, '{ if ($3 + 0 == 0 || $3 + 0 >= 16) print "no time source yet"; else if ($2 == "GPS") print "GPS, stratum " $3; else print "time servers, str. " $3 }')
+		fi;;
+	esac
+	x=118; [ $big = Internet ] && x=118
+	printf 'B 2 2 15 %s\nR 110 3 1 26 5\nS %d 0 15 %s\nS %d 16 %d %s\n' "$big" $x "$(echo "$l1" | cut -c1-22)" $x $lv2 "$(echo "$l2" | cut -c1-22)" | /usr/sbin/fx-lcd
+	n=$((n + 1)); sleep 4
+done

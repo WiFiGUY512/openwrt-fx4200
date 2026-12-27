@@ -1,0 +1,19 @@
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -14,6 +14,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/of_device.h>
++#include <linux/pci.h>
+ #include <linux/qcom_scm.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
+@@ -3101,7 +3102,7 @@
+ 	if (!strcmp(str, "bypass"))
+ 		return IOMMU_DOMAIN_UNMANAGED;
+ 	if (!strcmp(str, "atomic"))
+-		return IOMMU_DOMAIN_DMA;
++		return dev_is_pci(dev) ? 0 : IOMMU_DOMAIN_DMA;	/* fx: PCI (Wi-Fi) follows iommu.strict, the rest stays strict */
+ 	if (!strcmp(str, "disabled"))
+ 		return IOMMU_DOMAIN_IDENTITY;
+ 

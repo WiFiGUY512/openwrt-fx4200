@@ -1,0 +1,44 @@
+Subject: [PATCH] meson: add options for the decompressors
+
+Support for xz and zstd compressed files is built whenever the library
+is found. Add a feature option for each, so that a distribution can
+decide it; the default stays as it was.
+
+---
+--- a/meson.build
++++ b/meson.build
+@@ -18,14 +18,14 @@
+                   'tqftpserv.c']
+ tqftpserv_deps = []
+ 
+-xz_dep = dependency('liblzma', required : false)
++xz_dep = dependency('liblzma', required : get_option('xz'))
+ if xz_dep.found()
+   add_project_arguments('-DHAVE_XZ', language : 'c')
+   tqftpserv_srcs += 'xz-decompress.c'
+   tqftpserv_deps += xz_dep
+ endif
+ 
+-zstd_dep = dependency('libzstd', required : false)
++zstd_dep = dependency('libzstd', required : get_option('zstd'))
+ if zstd_dep.found()
+   add_project_arguments('-DHAVE_ZSTD', language : 'c')
+   tqftpserv_srcs += 'zstd-decompress.c'
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -2,3 +2,15 @@
+   type: 'string',
+   description: 'Directory for systemd system unit files'
+ )
++
++option('xz',
++  type: 'feature',
++  value: 'auto',
++  description: 'Whether or not to serve files compressed with xz'
++)
++
++option('zstd',
++  type: 'feature',
++  value: 'auto',
++  description: 'Whether or not to serve files compressed with zstd'
++)

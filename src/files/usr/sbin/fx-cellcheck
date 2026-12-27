@@ -1,0 +1,111 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-cellcheck: proves that the cellular connection really carries traffic, by itself, and says so in one plain line.
+# "Connected" alone is no proof: a session can be up with a data path that carries nothing.
+#   fx-cellcheck run [IF]    do the checks over the cellular device only (never over the wired way out), print each,
+#                            end with: "internet works over cellular: yes" or "...: no, because <why>"
+#   fx-cellcheck verdict     the last such line, and when
+# Results also go to /etc/fx/cell-history (flash) and the verdict to /var/run/fx-cell/verdict (screen, fx-cell status).
+# Nothing here prints a number that names the SIM or the modem.
+IF=${2:-${FXCHECK_IF:-wwan}}
+SET=${FXCHECK_SETTINGS:-/var/run/fx-cell/$IF/settings}
+H=${FXCHECK_HISTORY:-/etc/fx/cell-history}; V=/var/run/fx-cell/verdict
+# What is asked, in order of use. Several per line = tried in turn until one answers.
+PING4="${FXCHECK_PING4:-1.1.1.1 8.8.8.8 9.9.9.9}"
+PING6="${FXCHECK_PING6:-2606:4700:4700::1111 2001:4860:4860::8888}"
+NAME="${FXCHECK_NAME:-downloads.openwrt.org}"
+URL="${FXCHECK_URL:-http://downloads.openwrt.org/releases/23.05.4/targets/armsr/armv8/openwrt-23.05.4-armsr-armv8-generic-squashfs-combined.img.gz}"
+BYTES=1048576		# of the download, then it is cut off
+PHY=rmnet_ipa0
+
+out() { echo "$1"; echo "    $1" >> $H; }
+cnt() { for d in $DEV $PHY; do [ -d /sys/class/net/$d ] && echo "$d rx $(cat /sys/class/net/$d/statistics/rx_packets) tx $(cat /sys/class/net/$d/statistics/tx_packets)"; done | tr '\n' ';'; }
+num() { cat /sys/class/net/$DEV/statistics/$1_packets 2>/dev/null || echo 0; }
+# pingto FAMILY DEVICE SIZE TARGETS: first target that answers; prints "target loss% avg-ms"
+pingto() {
+	local f=$1 d=$2 s=$3 t r; shift 3
+	for t in "$@"; do
+		r=$(ping -$f -c 3 -W 2 -s $s -I $d $t 2>&1)
+		echo "$r" | grep -q " 0% packet loss\| 33% packet loss" && { echo "$t, $(echo "$r" | sed -n 's/.* \([0-9]*%\) packet loss.*/\1 lost/p'), $(echo "$r" | sed -n 's|.*= [0-9.]*/\([0-9.]*\)/.*|\1 ms|p')"; return 0; }
+	done
+	return 1
+}
+
+run() {
+	local wp ADDR= ADDR6= DNS1= DNS61= MTU= dev4= ok4= ok6= okdl= why= r t0 t1 n ip dns rx0 tx0 rx1 tx1 host gw=
+	mkdir -p ${V%/*}
+	DEV=${FXCHECK_DEV:-$(uci -q get network.$IF.device)}; DEV=${DEV:-rmnet_data0}
+	echo "$(date '+%Y-%m-%d %H:%M:%S') up $(cut -d. -f1 /proc/uptime) s | traffic check over $DEV" >> $H
+	[ -s "$SET" ] || { verdict no "the cellular connection is not up (nothing from the handler in $SET)"; return 1; }
+	. "$SET"
+	out "given by the carrier: IPv4 ${ADDR:-none}, IPv6 ${ADDR6:-none}, MTU ${MTU:-not said}"
+	if [ -n "$ADDR" ]; then dev4=$DEV
+	elif /usr/sbin/fx-clat status >/dev/null 2>&1; then dev4=clat0; gw="via 192.0.0.1"; out "IPv4 goes through the translation (clat0)"
+	else out "no IPv4 way out: the carrier gave none and the translation is not up ($(/usr/sbin/fx-clat status 2>&1))"; fi
+	out "counters before: $(cnt)"; rx0=$(num rx); tx0=$(num tx)
+
+	if [ -n "$dev4" ]; then
+		r=$(pingto 4 $dev4 56 $PING4) && { ok4=1; out "ok   IPv4 ping: $r"; } || out "FAIL IPv4 ping: no answer from any of: $PING4"
+		r=$(pingto 4 $dev4 1372 $PING4) && out "ok   IPv4 1400-byte packets: $r" || out "FAIL IPv4 1400-byte packets: no answer (small ones ${ok4:+pass, so the packet size limit is lower than expected}${ok4:-fail too})"
+	fi
+	if [ -n "$ADDR6" ]; then
+		r=$(pingto 6 $DEV 56 $PING6) && { ok6=1; out "ok   IPv6 ping: $r"; } || out "FAIL IPv6 ping: no answer from any of: $PING6"
+	fi
+
+	# One question to the carrier's own DNS server, sent over the cellular device.
+	dns=${DNS1:-$DNS61}; ip=
+	if [ -n "$dns" ]; then
+		case "$dns" in *:*) ip -6 route replace $dns dev $DEV 2>/dev/null;; *) ip route replace $dns ${gw:+$gw} dev ${dev4:-$DEV} 2>/dev/null;; esac
+		[ -n "$dev4" ] && n=A || n=AAAA
+		ip=$(nslookup -type=$n $NAME $dns 2>/dev/null | sed -n '/^Name:/,$s/^Address[^:]*: *//p' | head -1)
+		case "$dns" in *:*) ip -6 route del $dns dev $DEV 2>/dev/null;; *) ip route del $dns dev ${dev4:-$DEV} 2>/dev/null;; esac
+		[ -n "$ip" ] && out "ok   the carrier's DNS answers ($NAME)" || out "FAIL the carrier's DNS gave no answer for $NAME"
+	else out "--   DNS not asked: the carrier named no DNS server"; fi
+
+	# A download of up to 1 MB, held to the cellular device by a route to that one server.
+	host=$(echo "$URL" | sed 's|^[a-z]*://\([^/:]*\).*|\1|')
+	case "$host" in *[!0-9.]*) ;; *) ip=$host;; esac
+	if [ -n "$ip" ]; then
+		case "$ip" in *:*) ip -6 route replace $ip dev $DEV;; *) ip route replace $ip ${gw:+$gw} dev ${dev4:-$DEV};; esac 2>/dev/null
+		[ "$ip" = "$host" ] || { mkdir -p /tmp/hosts; echo "$ip $host" > /tmp/hosts/fx-cellcheck; killall -HUP dnsmasq 2>/dev/null; sleep 1; }
+		# Timed until 1 MB is in, 20 s at most; the rest of the file is not waited for.
+		rm -f /tmp/fx-cellcheck.dl; t0=$(date +%s); wget -q -T 15 -O /tmp/fx-cellcheck.dl "$URL" 2>/dev/null & wp=$!; n=0
+		while :; do
+			n=$(wc -c < /tmp/fx-cellcheck.dl 2>/dev/null || echo 0); t1=$(date +%s)
+			[ "$n" -ge $BYTES ] && break; [ $((t1 - t0)) -ge 20 ] && break
+			kill -0 $wp 2>/dev/null || { n=$(wc -c < /tmp/fx-cellcheck.dl 2>/dev/null || echo 0); break; }
+			sleep 1
+		done
+		kill $wp 2>/dev/null; rm -f /tmp/fx-cellcheck.dl
+		rm -f /tmp/hosts/fx-cellcheck; killall -HUP dnsmasq 2>/dev/null
+		case "$ip" in *:*) ip -6 route del $ip dev $DEV;; *) ip route del $ip dev ${dev4:-$DEV};; esac 2>/dev/null
+		t1=$((t1 - t0)); [ $t1 -lt 1 ] && t1=1
+		if [ "$n" -ge $BYTES ]; then okdl=1; out "ok   download: 1 MB in $t1 s (about $((8 * n / t1 / 1000)) kbit/s or more)"
+		elif [ "$n" -gt 0 ]; then out "FAIL download: stopped after $n bytes in $t1 s"
+		else out "FAIL download: nothing came in $t1 s"; fi
+	else out "FAIL download: not tried, the server's address is not known (DNS failed)"; fi
+
+	rx1=$(num rx); tx1=$(num tx); out "counters after:  $(cnt)"
+	if [ -n "$okdl" ] && [ -n "$ok4$ok6" ]; then
+		verdict yes "${ok4:+IPv4 }${ok4:+${ok6:+and }}${ok6:+IPv6 }tested"
+	else
+		if [ $((tx1 - tx0)) -le 0 ]; then why="nothing leaves the router on $DEV (data path)"
+		elif [ $((rx1 - rx0)) -le 0 ]; then why="packets leave on $DEV but nothing comes back (carrier side, or the data path's return half)"
+		elif [ -z "$ok4$ok6" ]; then why="traffic moves on $DEV but no ping was answered"
+		elif [ -z "$ip" ]; then why="pings pass but the carrier's DNS does not answer"
+		else why="pings pass but the download failed"; fi
+		verdict no "$why"
+	fi
+}
+verdict() {
+	local l; [ "$1" = yes ] && l="internet works over cellular: yes ($2)" || l="internet works over cellular: no, because $2"
+	echo "$(date +%s) $1 $2" > $V; out "$l"; logger -t fx-cellcheck "$l"
+	[ "$1" = yes ]
+}
+
+case "$1" in
+run) run;;
+verdict) [ -s $V ] || { echo "no check has run yet"; exit 1; }; read t a w < $V; echo "internet works over cellular: $a${w:+ ($w)}, $(( ($(date +%s) - t) / 60 )) min ago"; [ "$a" = yes ];;
+*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

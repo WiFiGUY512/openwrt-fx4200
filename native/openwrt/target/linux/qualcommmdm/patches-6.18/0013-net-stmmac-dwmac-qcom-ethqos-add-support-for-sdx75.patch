@@ -1,0 +1,300 @@
+Subject: [PATCH 13/26] net: stmmac: dwmac-qcom-ethqos: Add support for SDX75
+
+The two Ethernet MACs of the SDX75 (and of the SDX72, which is the
+same design) are XGMAC cores in the EMAC wrapper, with an XPCS and the
+SGMII PHY, for SGMII and 2500BASE-X.
+
+They differ from the SA8775P in three ways:
+
+ - The core is an XGMAC, not a GMAC4.
+ - The I/O macro block of the wrapper is not accessible to the
+   non-secure world. The firmware sets it up for an interface mode and
+   a speed (qcom_scm_ethqos_configure()), so the driver must not read
+   or write the block, including for the register dump.
+ - The SGMII, PCS and XGXS clocks of the wrapper have to be enabled by
+   the driver.
+
+The in-band signalling is handled by the XPCS, which stmmac takes from
+the pcs-handle property.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+Nothing of this has run on hardware. The first call (speed 10, SGMII) mirrors what the downstream
+driver does at probe on a running unit.
+
+ 2 files changed, 146 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/Kconfig b/drivers/net/ethernet/stmicro/stmmac/Kconfig
+--- a/drivers/net/ethernet/stmicro/stmmac/Kconfig
++++ b/drivers/net/ethernet/stmicro/stmmac/Kconfig
+@@ -126,6 +126,7 @@
+ 	tristate "Qualcomm ETHQOS support"
+ 	default ARCH_QCOM
+ 	depends on OF && (ARCH_QCOM || COMPILE_TEST)
++	select QCOM_SCM
+ 	help
+ 	  Support for the Qualcomm ETHQOS core.
+ 
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwmac-qcom-ethqos.c b/drivers/net/ethernet/stmicro/stmmac/dwmac-qcom-ethqos.c
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-qcom-ethqos.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-qcom-ethqos.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2018-19, Linaro Limited
+ 
++#include <linux/clk.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+@@ -99,6 +101,10 @@
+ 	u32 dma_addr_width;
+ 	struct dwmac4_addrs dwmac4_addrs;
+ 	bool needs_sgmii_loopback;
++	bool has_xgmac;
++	bool io_macro_scm;
++	const char * const *clk_names;
++	unsigned int num_clks;
+ };
+ 
+ struct qcom_ethqos {
+@@ -118,6 +124,13 @@
+ 	bool rgmii_config_loopback_en;
+ 	bool has_emac_ge_3;
+ 	bool needs_sgmii_loopback;
++
++	/* The I/O macro is only accessible to the firmware */
++	bool io_macro_scm;
++	phys_addr_t rgmii_phys;
++
++	struct clk_bulk_data *clks;
++	unsigned int num_clks;
+ };
+ 
+ static int rgmii_readl(struct qcom_ethqos *ethqos, unsigned int offset)
+@@ -197,6 +210,22 @@
+ 
+ static void ethqos_set_func_clk_en(struct qcom_ethqos *ethqos)
+ {
++	if (ethqos->io_macro_scm) {
++		int ret;
++
++		/*
++		 * Have the firmware set the I/O macro up for SGMII so that
++		 * the MAC is clocked. The speed is adjusted once
++		 * ethqos_fix_mac_speed() is invoked.
++		 */
++		ret = qcom_scm_ethqos_configure(ethqos->rgmii_phys, SPEED_10,
++						QCOM_SCM_ETHQOS_MODE_SGMII);
++		if (ret)
++			dev_warn(&ethqos->pdev->dev,
++				 "Failed to set up the I/O macro: %d\n", ret);
++		return;
++	}
++
+ 	qcom_ethqos_set_sgmii_loopback(ethqos, true);
+ 	rgmii_updatel(ethqos, RGMII_CONFIG_FUNC_CLK_EN,
+ 		      RGMII_CONFIG_FUNC_CLK_EN, RGMII_IO_MACRO_CONFIG);
+@@ -675,6 +704,40 @@
+ 	return val;
+ }
+ 
++/* The firmware configures the I/O macro; the XPCS handles the in-band part */
++static int ethqos_configure_sgmii_scm(struct qcom_ethqos *ethqos, int speed)
++{
++	u32 mode = QCOM_SCM_ETHQOS_MODE_SGMII;
++	int serdes_speed = SPEED_1000;
++	int ret;
++
++	if (speed == SPEED_2500) {
++		mode = QCOM_SCM_ETHQOS_MODE_2500BASEX;
++		serdes_speed = SPEED_2500;
++	}
++
++	ret = qcom_scm_ethqos_configure(ethqos->rgmii_phys, speed, mode);
++	if (ret) {
++		dev_err(&ethqos->pdev->dev,
++			"Failed to configure the I/O macro: %d\n", ret);
++		return ret;
++	}
++
++	ethqos_set_serdes_speed(ethqos, serdes_speed);
++
++	return 0;
++}
++
++/* The PCS between the MAC and the SerDes, named by pcs-handle */
++static struct phylink_pcs *ethqos_select_pcs(struct stmmac_priv *priv,
++					     phy_interface_t interface)
++{
++	if (!priv->hw->xpcs)
++		return NULL;
++
++	return xpcs_to_phylink_pcs(priv->hw->xpcs);
++}
++
+ static int ethqos_configure(struct qcom_ethqos *ethqos, int speed)
+ {
+ 	return ethqos->configure_func(ethqos, speed);
+@@ -725,6 +788,13 @@
+ 			return ret;
+ 		}
+ 
++		ret = clk_bulk_prepare_enable(ethqos->num_clks, ethqos->clks);
++		if (ret) {
++			dev_err(&ethqos->pdev->dev, "clocks enable failed\n");
++			clk_disable_unprepare(ethqos->link_clk);
++			return ret;
++		}
++
+ 		/* Enable functional clock to prevent DMA reset to timeout due
+ 		 * to lacking PHY clock after the hardware block has been power
+ 		 * cycled. The actual configuration will be adjusted once
+@@ -732,6 +802,7 @@
+ 		 */
+ 		ethqos_set_func_clk_en(ethqos);
+ 	} else {
++		clk_bulk_disable_unprepare(ethqos->num_clks, ethqos->clks);
+ 		clk_disable_unprepare(ethqos->link_clk);
+ 	}
+ 
+@@ -768,6 +839,7 @@
+ 	struct stmmac_resources stmmac_res;
+ 	struct device *dev = &pdev->dev;
+ 	struct qcom_ethqos *ethqos;
++	struct resource *res;
+ 	int ret, i;
+ 
+ 	ret = stmmac_get_platform_resources(pdev, &stmmac_res);
+@@ -787,7 +859,25 @@
+ 	if (!ethqos)
+ 		return -ENOMEM;
+ 
++	data = of_device_get_match_data(dev);
++	ethqos->io_macro_scm = data->io_macro_scm;
++
+ 	ethqos->phy_mode = plat_dat->phy_interface;
++	if (ethqos->io_macro_scm) {
++		if (ethqos->phy_mode != PHY_INTERFACE_MODE_SGMII &&
++		    ethqos->phy_mode != PHY_INTERFACE_MODE_2500BASEX)
++			return dev_err_probe(dev, -EINVAL,
++					     "Unsupported phy mode %s\n",
++					     phy_modes(ethqos->phy_mode));
++
++		if (!qcom_scm_is_available())
++			return -EPROBE_DEFER;
++
++		if (!qcom_scm_ethqos_configure_available())
++			return dev_err_probe(dev, -ENODEV,
++					     "The firmware cannot configure the I/O macro\n");
++	}
++
+ 	switch (ethqos->phy_mode) {
+ 	case PHY_INTERFACE_MODE_RGMII:
+ 	case PHY_INTERFACE_MODE_RGMII_ID:
+@@ -797,7 +887,10 @@
+ 		break;
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+ 	case PHY_INTERFACE_MODE_SGMII:
+-		ethqos->configure_func = ethqos_configure_sgmii;
++		if (ethqos->io_macro_scm)
++			ethqos->configure_func = ethqos_configure_sgmii_scm;
++		else
++			ethqos->configure_func = ethqos_configure_sgmii;
+ 		break;
+ 	default:
+ 		dev_err(dev, "Unsupported phy mode %s\n",
+@@ -806,14 +899,23 @@
+ 	}
+ 
+ 	ethqos->pdev = pdev;
+-	ethqos->rgmii_base = devm_platform_ioremap_resource_byname(pdev, "rgmii");
+-	if (IS_ERR(ethqos->rgmii_base))
+-		return dev_err_probe(dev, PTR_ERR(ethqos->rgmii_base),
+-				     "Failed to map rgmii resource\n");
++	if (ethqos->io_macro_scm) {
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++						   "rgmii");
++		if (!res)
++			return dev_err_probe(dev, -ENODEV,
++					     "Failed to get rgmii resource\n");
++
++		ethqos->rgmii_phys = res->start;
++	} else {
++		ethqos->rgmii_base = devm_platform_ioremap_resource_byname(pdev, "rgmii");
++		if (IS_ERR(ethqos->rgmii_base))
++			return dev_err_probe(dev, PTR_ERR(ethqos->rgmii_base),
++					     "Failed to map rgmii resource\n");
++	}
+ 
+ 	ethqos->mac_base = stmmac_res.addr;
+ 
+-	data = of_device_get_match_data(dev);
+ 	ethqos->por = data->por;
+ 	ethqos->num_por = data->num_por;
+ 	ethqos->rgmii_config_loopback_en = data->rgmii_config_loopback_en;
+@@ -825,6 +927,22 @@
+ 		return dev_err_probe(dev, PTR_ERR(ethqos->link_clk),
+ 				     "Failed to get link_clk\n");
+ 
++	if (data->num_clks) {
++		ethqos->num_clks = data->num_clks;
++		ethqos->clks = devm_kcalloc(dev, data->num_clks,
++					    sizeof(*ethqos->clks), GFP_KERNEL);
++		if (!ethqos->clks)
++			return -ENOMEM;
++
++		for (i = 0; i < data->num_clks; i++)
++			ethqos->clks[i].id = data->clk_names[i];
++
++		ret = devm_clk_bulk_get(dev, ethqos->num_clks, ethqos->clks);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "Failed to get clocks\n");
++	}
++
+ 	ret = ethqos_clks_config(ethqos, true);
+ 	if (ret)
+ 		return ret;
+@@ -844,9 +962,13 @@
+ 
+ 	plat_dat->bsp_priv = ethqos;
+ 	plat_dat->fix_mac_speed = ethqos_fix_mac_speed;
+-	plat_dat->dump_debug_regs = rgmii_dump;
++	if (ethqos->io_macro_scm)
++		plat_dat->select_pcs = ethqos_select_pcs;
++	else
++		plat_dat->dump_debug_regs = rgmii_dump;
+ 	plat_dat->ptp_clk_freq_config = ethqos_ptp_clk_freq_config;
+-	plat_dat->core_type = DWMAC_CORE_GMAC4;
++	plat_dat->core_type = data->has_xgmac ? DWMAC_CORE_XGMAC :
++						DWMAC_CORE_GMAC4;
+ 	if (ethqos->has_emac_ge_3)
+ 		plat_dat->dwmac4_addrs = &data->dwmac4_addrs;
+ 	plat_dat->pmt = 1;
+@@ -869,10 +991,25 @@
+ 	return devm_stmmac_pltfr_probe(pdev, plat_dat, &stmmac_res);
+ }
+ 
++/* The interface clocks of the wrapper: SGMII, PCS and XGXS, each RX and TX */
++static const char * const sdx75_clk_names[] = {
++	"sgmii_rx", "sgmii_tx", "pcs_rx", "pcs_tx", "xgxs_rx", "xgxs_tx",
++};
++
++static const struct ethqos_emac_driver_data sdx75_data = {
++	.link_clk_name = "phyaux",
++	.dma_addr_width = 40,
++	.has_xgmac = true,
++	.io_macro_scm = true,
++	.clk_names = sdx75_clk_names,
++	.num_clks = ARRAY_SIZE(sdx75_clk_names),
++};
++
+ static const struct of_device_id qcom_ethqos_match[] = {
+ 	{ .compatible = "qcom,qcs404-ethqos", .data = &emac_v2_3_0_data},
+ 	{ .compatible = "qcom,sa8775p-ethqos", .data = &emac_v4_0_0_data},
+ 	{ .compatible = "qcom,sc8280xp-ethqos", .data = &emac_v3_0_0_data},
++	{ .compatible = "qcom,sdx75-ethqos", .data = &sdx75_data},
+ 	{ .compatible = "qcom,sm8150-ethqos", .data = &emac_v2_1_0_data},
+ 	{ }
+ };

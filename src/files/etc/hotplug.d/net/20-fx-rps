@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# The cellular data device is made only when the data path to the modem is opened (fx-datapath), after fx-tune
+# has spread the receive work of the devices that were there at start-up. Without this, core 0 takes every cellular packet and is the
+# ceiling. Measured 2026-12-26 with downloads ending on the router itself: 311 Mbit/s (core 0 at 82 % in
+# softirq) without, 579 Mbit/s with the three other cores sharing. Core 0 is left out: it already takes the
+# modem's interrupt and unpacks what the modem hands over.
+[ "$ACTION" = add ] || exit 0
+case "$INTERFACE" in
+rmnet_data*) for q in /sys/class/net/$INTERFACE/queues/rx-*; do [ -e $q/rps_cpus ] && echo e > $q/rps_cpus 2>/dev/null; done;;
+esac
+exit 0

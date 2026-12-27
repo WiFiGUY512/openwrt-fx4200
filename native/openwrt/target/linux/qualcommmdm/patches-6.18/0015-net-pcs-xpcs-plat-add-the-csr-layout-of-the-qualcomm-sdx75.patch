@@ -1,0 +1,259 @@
+Subject: [PATCH 15/26] net: pcs: xpcs-plat: Add the CSR layout of the Qualcomm SDX75
+
+The XPCS in the EMAC wrapper of the Qualcomm SDX75 is memory mapped,
+but neither directly (MMD and register number as the address) nor
+through the viewport register. The wrapper maps:
+
+  0x0000  PCS MMD, standard registers
+  0x2000  PCS MMD, vendor-specific registers (0x8000 and up)
+  0x3000  vendor-specific MMD 1
+  0x4000  vendor-specific MMD 2, standard registers
+  0x5000  vendor-specific MMD 2, vendor-specific registers
+
+with one register per 32-bit word. Add this as a third access method,
+chosen by the match data. MMDs that the wrapper does not map read as an
+absent device, so give the PCS a PMA ID of its own (the Qualcomm SGMII
+PHY) rather than have one read from MMD 1.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+wsl/xpcsverify.py compares the offset rule with the downstream register list: 26 registers whose
+number is fixed by mdio.h, mii.h or pcs-xpcs.h, no mismatch. Needs the CSR clock fix carried as backport 0102 (the 6.18 driver disables a clock it never
+enabled at the first runtime suspend).
+
+ 2 files changed, 135 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/net/pcs/pcs-xpcs-plat.c b/drivers/net/pcs/pcs-xpcs-plat.c
+--- a/drivers/net/pcs/pcs-xpcs-plat.c
++++ b/drivers/net/pcs/pcs-xpcs-plat.c
+@@ -24,10 +24,23 @@
+ /* Page select register for the indirect MMIO CSRs access */
+ #define DW_VR_CSR_VIEWPORT		0xff
+ 
++/*
++ * Qualcomm EMAC wrapper: the CSRs of three MMDs are mapped one per 32-bit
++ * word, the standard and the vendor-specific registers of an MMD apart.
++ */
++#define DW_QCOM_CSR_PCS_SR		0x0000
++#define DW_QCOM_CSR_PCS_VR		0x2000
++#define DW_QCOM_CSR_VEND1_SR		0x3000
++#define DW_QCOM_CSR_VEND2_SR		0x4000
++#define DW_QCOM_CSR_VEND2_VR		0x5000
++#define DW_QCOM_CSR_SPACE_SIZE		0x5100
++#define DW_QCOM_CSR_VR			BIT(15)
++
+ struct dw_xpcs_plat {
+ 	struct platform_device *pdev;
+ 	struct mii_bus *bus;
+ 	bool reg_indir;
++	bool reg_qcom;
+ 	int reg_width;
+ 	void __iomem *reg_base;
+ 	struct clk *cclk;
+@@ -162,6 +175,102 @@
+ 	return 0;
+ }
+ 
++static int xpcs_mmio_qcom_offset(int dev, int reg)
++{
++	bool vr = reg & DW_QCOM_CSR_VR;
++	int base, size;
++
++	reg &= ~DW_QCOM_CSR_VR;
++
++	switch (dev) {
++	case MDIO_MMD_PCS:
++		base = vr ? DW_QCOM_CSR_PCS_VR : DW_QCOM_CSR_PCS_SR;
++		size = vr ? DW_QCOM_CSR_VEND1_SR - DW_QCOM_CSR_PCS_VR :
++			    DW_QCOM_CSR_PCS_VR - DW_QCOM_CSR_PCS_SR;
++		break;
++	case MDIO_MMD_VEND1:
++		if (vr)
++			return -ENXIO;
++		base = DW_QCOM_CSR_VEND1_SR;
++		size = DW_QCOM_CSR_VEND2_SR - DW_QCOM_CSR_VEND1_SR;
++		break;
++	case MDIO_MMD_VEND2:
++		base = vr ? DW_QCOM_CSR_VEND2_VR : DW_QCOM_CSR_VEND2_SR;
++		size = vr ? DW_QCOM_CSR_SPACE_SIZE - DW_QCOM_CSR_VEND2_VR :
++			    DW_QCOM_CSR_VEND2_VR - DW_QCOM_CSR_VEND2_SR;
++		break;
++	default:
++		return -ENXIO;
++	}
++
++	if (reg * 4 >= size)
++		return -ENXIO;
++
++	return base + reg * 4;
++}
++
++static int xpcs_mmio_read_reg_qcom(struct dw_xpcs_plat *pxpcs,
++				   int dev, int reg)
++{
++	int ofs, ret;
++
++	/* The other MMDs are not there: read as an absent MDIO device */
++	ofs = xpcs_mmio_qcom_offset(dev, reg);
++	if (ofs < 0)
++		return 0xffff;
++
++	ret = pm_runtime_resume_and_get(&pxpcs->pdev->dev);
++	if (ret)
++		return ret;
++
++	ret = readl(pxpcs->reg_base + ofs) & 0xffff;
++
++	pm_runtime_put(&pxpcs->pdev->dev);
++
++	return ret;
++}
++
++static int xpcs_mmio_write_reg_qcom(struct dw_xpcs_plat *pxpcs,
++				    int dev, int reg, u16 val)
++{
++	int ofs, ret;
++
++	ofs = xpcs_mmio_qcom_offset(dev, reg);
++	if (ofs < 0)
++		return ofs;
++
++	ret = pm_runtime_resume_and_get(&pxpcs->pdev->dev);
++	if (ret)
++		return ret;
++
++	writel(val, pxpcs->reg_base + ofs);
++
++	pm_runtime_put(&pxpcs->pdev->dev);
++
++	return 0;
++}
++
++static int xpcs_mmio_read_reg(struct dw_xpcs_plat *pxpcs, int dev, int reg)
++{
++	if (pxpcs->reg_qcom)
++		return xpcs_mmio_read_reg_qcom(pxpcs, dev, reg);
++	else if (pxpcs->reg_indir)
++		return xpcs_mmio_read_reg_indirect(pxpcs, dev, reg);
++	else
++		return xpcs_mmio_read_reg_direct(pxpcs, dev, reg);
++}
++
++static int xpcs_mmio_write_reg(struct dw_xpcs_plat *pxpcs, int dev, int reg,
++			       u16 val)
++{
++	if (pxpcs->reg_qcom)
++		return xpcs_mmio_write_reg_qcom(pxpcs, dev, reg, val);
++	else if (pxpcs->reg_indir)
++		return xpcs_mmio_write_reg_indirect(pxpcs, dev, reg, val);
++	else
++		return xpcs_mmio_write_reg_direct(pxpcs, dev, reg, val);
++}
++
+ static int xpcs_mmio_read_c22(struct mii_bus *bus, int addr, int reg)
+ {
+ 	struct dw_xpcs_plat *pxpcs = bus->priv;
+@@ -169,10 +278,7 @@
+ 	if (addr != 0)
+ 		return -ENODEV;
+ 
+-	if (pxpcs->reg_indir)
+-		return xpcs_mmio_read_reg_indirect(pxpcs, MDIO_MMD_VEND2, reg);
+-	else
+-		return xpcs_mmio_read_reg_direct(pxpcs, MDIO_MMD_VEND2, reg);
++	return xpcs_mmio_read_reg(pxpcs, MDIO_MMD_VEND2, reg);
+ }
+ 
+ static int xpcs_mmio_write_c22(struct mii_bus *bus, int addr, int reg, u16 val)
+@@ -182,10 +288,7 @@
+ 	if (addr != 0)
+ 		return -ENODEV;
+ 
+-	if (pxpcs->reg_indir)
+-		return xpcs_mmio_write_reg_indirect(pxpcs, MDIO_MMD_VEND2, reg, val);
+-	else
+-		return xpcs_mmio_write_reg_direct(pxpcs, MDIO_MMD_VEND2, reg, val);
++	return xpcs_mmio_write_reg(pxpcs, MDIO_MMD_VEND2, reg, val);
+ }
+ 
+ static int xpcs_mmio_read_c45(struct mii_bus *bus, int addr, int dev, int reg)
+@@ -195,10 +298,7 @@
+ 	if (addr != 0)
+ 		return -ENODEV;
+ 
+-	if (pxpcs->reg_indir)
+-		return xpcs_mmio_read_reg_indirect(pxpcs, dev, reg);
+-	else
+-		return xpcs_mmio_read_reg_direct(pxpcs, dev, reg);
++	return xpcs_mmio_read_reg(pxpcs, dev, reg);
+ }
+ 
+ static int xpcs_mmio_write_c45(struct mii_bus *bus, int addr, int dev,
+@@ -209,10 +309,7 @@
+ 	if (addr != 0)
+ 		return -ENODEV;
+ 
+-	if (pxpcs->reg_indir)
+-		return xpcs_mmio_write_reg_indirect(pxpcs, dev, reg, val);
+-	else
+-		return xpcs_mmio_write_reg_direct(pxpcs, dev, reg, val);
++	return xpcs_mmio_write_reg(pxpcs, dev, reg, val);
+ }
+ 
+ static struct dw_xpcs_plat *xpcs_plat_create_data(struct platform_device *pdev)
+@@ -234,9 +331,28 @@
+ {
+ 	struct platform_device *pdev = pxpcs->pdev;
+ 	struct device *dev = &pdev->dev;
++	const struct dw_xpcs_info *info;
+ 	resource_size_t spc_size;
+ 	struct resource *res;
+ 
++	info = device_get_match_data(dev);
++	if (info && info->pma == DW_XPCS_PMA_QCOM_SGMII_ID) {
++		pxpcs->reg_qcom = true;
++		pxpcs->reg_width = 4;
++
++		pxpcs->reg_base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++		if (IS_ERR(pxpcs->reg_base))
++			return dev_err_probe(dev, PTR_ERR(pxpcs->reg_base),
++					     "Failed to map reg-space\n");
++
++		if (resource_size(res) < DW_QCOM_CSR_SPACE_SIZE) {
++			dev_err(dev, "Invalid reg-space size\n");
++			return -EINVAL;
++		}
++
++		return 0;
++	}
++
+ 	if (!device_property_read_u32(dev, "reg-io-width", &pxpcs->reg_width)) {
+ 		if (pxpcs->reg_width != 2 && pxpcs->reg_width != 4) {
+ 			dev_err(dev, "Invalid reg-space data width\n");
+@@ -475,6 +591,7 @@
+ DW_XPCS_INFO_DECLARE(xpcs_pma_gen4_6g, DW_XPCS_ID_NATIVE, DW_XPCS_PMA_GEN4_6G_ID);
+ DW_XPCS_INFO_DECLARE(xpcs_pma_gen5_10g, DW_XPCS_ID_NATIVE, DW_XPCS_PMA_GEN5_10G_ID);
+ DW_XPCS_INFO_DECLARE(xpcs_pma_gen5_12g, DW_XPCS_ID_NATIVE, DW_XPCS_PMA_GEN5_12G_ID);
++DW_XPCS_INFO_DECLARE(xpcs_qcom_sgmii, DW_XPCS_ID_NATIVE, DW_XPCS_PMA_QCOM_SGMII_ID);
+ 
+ static const struct of_device_id xpcs_of_ids[] = {
+ 	{ .compatible = "snps,dw-xpcs", .data = &xpcs_generic },
+@@ -485,6 +602,7 @@
+ 	{ .compatible = "snps,dw-xpcs-gen4-6g", .data = &xpcs_pma_gen4_6g },
+ 	{ .compatible = "snps,dw-xpcs-gen5-10g", .data = &xpcs_pma_gen5_10g },
+ 	{ .compatible = "snps,dw-xpcs-gen5-12g", .data = &xpcs_pma_gen5_12g },
++	{ .compatible = "qcom,sdx75-xpcs", .data = &xpcs_qcom_sgmii },
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, xpcs_of_ids);
+diff --git a/include/linux/pcs/pcs-xpcs.h b/include/linux/pcs/pcs-xpcs.h
+--- a/include/linux/pcs/pcs-xpcs.h
++++ b/include/linux/pcs/pcs-xpcs.h
+@@ -38,6 +38,7 @@
+ 	DW_XPCS_PMA_GEN4_6G_ID,
+ 	DW_XPCS_PMA_GEN5_10G_ID,
+ 	DW_XPCS_PMA_GEN5_12G_ID,
++	DW_XPCS_PMA_QCOM_SGMII_ID,
+ 	WX_TXGBE_XPCS_PMA_10G_ID = 0x0018fc80,
+ };
+ 

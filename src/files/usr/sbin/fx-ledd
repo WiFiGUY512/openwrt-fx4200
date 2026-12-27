@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Front lights, following Inseego's own rules (stock /opt/nvtl/etc/led/config.xml), as the only writer to the light controller.
+#   Wi-Fi light:    off = Wi-Fi off, cyan blinking = starting, green = on, red = failed to start
+#   Internet light: cyan = Ethernet WAN, blue = 5G, green = LTE, red = no connection   (the light next to the power button)
+#   Signal light:   blue/cyan/green/yellow/red = 5..1 bars, cyan blinking = searching, red blinking = no SIM or no service
+# Inseego uses white where this says cyan; white renders purple on this board, so cyan was chosen (2026-12-24).
+# Bars from RSRP are our own estimate (stock takes them from Inseego's modem service): -85/-95/-105/-115 dBm.
+set_led() { # name color on off ; writes only on change
+	eval "old=\$L_$1"; new="$2,${3:-0},${4:-0}"
+	[ "$old" = "$new" ] && return
+	/usr/sbin/fx-led "$1" "$2" "${3:-0}" "${4:-0}" >/dev/null 2>&1 && eval "L_$1=\$new"
+}
+while :; do
+	# Wi-Fi
+	if [ "$(cat /sys/class/net/ath0/carrier 2>/dev/null)" = 1 ] || [ "$(cat /sys/class/net/ath1/carrier 2>/dev/null)" = 1 ]; then set_led WIFI 2
+	elif [ -e /tmp/fx-starting ] || [ ! -e /tmp/fx-up.log ]; then
+		if [ -e /etc/fx/radio-off ]; then set_led WIFI 0; else set_led WIFI 6 500 500; fi
+	elif [ -d /sys/class/net/wifi0 ] && ! [ -d /sys/class/net/ath0 ] && ! [ -d /sys/class/net/ath1 ]; then set_led WIFI 0
+	else set_led WIFI 1; fi
+	# Cellular state
+	reg=none; tech=lte; q=
+	if [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" = running ] && [ -c /dev/smd7 ]; then
+		r=$(FXAT_WAIT=1 /usr/sbin/fx-at -d /dev/smd7 'AT+CEREG?' 'AT+C5GREG?' 2>/dev/null)
+		case "$r" in *"+C5GREG: "?,[15]*) reg=yes; tech=5g;; *"+CEREG: "?,[15]*) reg=yes;; *"REG: "?,2*) reg=search;; *) reg=no;; esac
+	fi
+	# Internet light
+	wan=$(ip -4 route show default 2>/dev/null | sed -n '1s/.* dev \([^ ]*\).*/\1/p')
+	case "$wan" in
+		eth1) set_led BAT 6;;
+		rmnet*|clat0) [ $tech = 5g ] && set_led BAT 4 || set_led BAT 2;;
+		*) if [ -e /tmp/fx-starting ]; then set_led BAT 6 500 500; else set_led BAT 1; fi;;
+	esac
+	# Signal light
+	case $reg in
+	yes)	q=$(/usr/sbin/fx-qmi --nas-get-signal-info 2>/dev/null | sed -n "s/.*RSRP: '\(-[0-9]*\) dBm'.*/\1/p" | sort -n | tail -1)
+		if [ -z "$q" ]; then set_led SIGNAL 2
+		elif [ $q -ge -85 ]; then set_led SIGNAL 4; elif [ $q -ge -95 ]; then set_led SIGNAL 6
+		elif [ $q -ge -105 ]; then set_led SIGNAL 2; elif [ $q -ge -115 ]; then set_led SIGNAL 3; else set_led SIGNAL 1; fi;;
+	search)	set_led SIGNAL 6 500 500;;
+	no)	set_led SIGNAL 1 500 500;;
+	*)	if [ -e /tmp/fx-starting ] || [ ! -e /tmp/fx-up.log ]; then set_led SIGNAL 6 500 500; else set_led SIGNAL 1 500 500; fi;;
+	esac
+	echo "$reg $tech $q" > /tmp/fx-cell
+	sleep 10
+done

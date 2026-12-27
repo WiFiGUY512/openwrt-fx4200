@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-battery [raw] : battery and charger state from the board microcontroller (read-only queries).
+# The answers' exact units are as the microcontroller gives them; "raw" prints each answer untouched.
+q() {
+	exec 3<>/dev/ttyHS0 || exit 1
+	stty -F /dev/ttyHS0 115200 raw -echo
+	printf '%s\r\n' "$1" >&3
+	( cat <&3 > /tmp/fx-bat.out & p=$!; sleep 1; kill $p ) 2>/dev/null
+	exec 3>&-
+	tr -d '\r' < /tmp/fx-bat.out | grep -v -e '^$' -e '^OK$' | tr '\n' ' '
+}
+for c in BATEXIST BATCAP BATFULL BATTEMP BATTERR BATTINFO CHGEXIST CHGSTATE PDSTATE; do
+	echo "$c: $(q "AT+$c?")"
+done
+rm -f /tmp/fx-bat.out

@@ -1,0 +1,26 @@
+wifi: ath12k: pci: reset the chip before clearing WLAON_WARM_SW_ENTRY on power down
+
+Found on: QCN9274 hw2.0 (PCI 17cb:1109, dual-mac), firmware WBE.1.6, host Qualcomm SDX72 (arm-smmu on the PCIe
+root port), driver from backports 6.16. Seen at every driver unload, every restart of the driver and every
+system shutdown.
+
+Symptom (with an IOMMU):
+  arm-smmu 15000000.apps-smmu: Unhandled arm-smmu context fault from 0000:01:00.0!
+  arm-smmu 15000000.apps-smmu: FAR = 0x00000000bd9669c0
+  arm-smmu 15000000.apps-smmu: FSR = 0x80000402 [TF W MULTI]
+Without an IOMMU the same write lands in host memory that has already been freed.
+
+Cause, measured with markers between every step of ath12k_pci_power_down():
+  ath12k_mhi_stop() has returned (MHI powered off, its buffers unmapped), the firmware is still running.
+  ath12k_pci_sw_reset(ab, false) -> ath12k_pci_clear_dbg_registers() writes 0 to WLAON_WARM_SW_ENTRY.
+  ~110 microseconds after that write the device does a DMA write to an address the host no longer maps.
+  The register read back 2 before the write. On power UP the same write causes nothing (firmware not running).
+
+Fix: when powering down, do the SoC global reset first, so the firmware is stopped before the warm-entry
+register is touched; then clear the registers and reset again as before, so the chip is not left to take the
+warm path. The power-up sequence is unchanged.
+
+Tested: 6 unload/load cycles, wifi down/up, 2 system restarts, 1 reflash: no fault, radios come back every time,
+throughput unchanged (EHT 2x2 40 MHz, 477/547 Mbps TCP).
+
+Not tested: WCN7850 (shares this code path), suspend/resume (is_suspend = true), hosts without an IOMMU.

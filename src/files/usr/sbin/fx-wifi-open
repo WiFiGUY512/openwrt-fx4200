@@ -1,0 +1,590 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-wifi-open up | down | unload | status | load | auto | conf | check | up1 RADIO | down1 RADIO
+# Wi-Fi on the open stack: cfg80211 + mac80211 + ath12k from Linux backports 6.16 as modules
+# (/lib/modules/<kernel>/open16/), open firmware from linux-firmware, on a kernel started with fxwifi=open
+# (Qualcomm's own Wi-Fi stack cannot load there).
+#
+#   load    modules only            up      load, then every enabled network of /etc/config/wireless
+#   down    stop the networks       conf    write the hostapd files only (to read them: /var/run/fx-wifi/)
+#   unload  down, then the driver out (done before a restart: see /etc/init.d/fx-radio)
+#   auto    what fx-wifi-up calls at start-up: "up", unless /etc/fx/wifi-open-off exists
+#   check   name every setting that would not be carried out as written, one per line, and change nothing:
+#             refused: SECTION: why             that network is not started (never started as something else)
+#             ignored: SECTION.OPTION: why      the rest is carried out, this is not
+#           exit 0 = nothing to say, 1 = something ignored, 2 = something refused.
+#           FX_CONF=FOLDER reads FOLDER/wireless instead of /etc/config/wireless (a copy being prepared), and
+#           FX_RUN=FOLDER makes "conf" write its files there: both together try settings without a radio.
+#
+# Settings come from /etc/config/wireless, the same sections Qualcomm's stack used:
+#   wifi-device radioN: channel, htmode (HT20 HT40 HT80 HT160), hwmode (..a = 5 GHz, ..g = 2.4 GHz),
+#                      country, disabled, txpower, and "be" (0 = no Wi-Fi 7 rates)
+#   wifi-iface:        device, ssid, encryption (none | psk2.. ), key, sae (1 = WPA3 beside WPA2), network,
+#                      hidden, isolate, disabled, ifname
+# Interface names are Qualcomm's (first network of radio N = athN, further ones athNM), so the lights, the
+# screen, fx-wifi-bridge and fx-gateway keep working. One hostapd per radio; all radios are one phy.
+#
+# Firmware folder /lib/firmware/ath12k/QCN9274/hw2.0/: firmware-2.bin with amss.bin and amss_dualmac.bin beside
+# it (this kernel's MHI loads by file name), board.bin and regdb.bin = this unit's own board data, copied from
+# Qualcomm's folder on first use. The chip has no board id programmed: BOARD below is what the stock system
+# assumes for it (bit 0x1000 = the two-radio firmware image).
+V=$(uname -r); M=/lib/modules/$V/open16; F=/lib/firmware/ath12k/QCN9274/hw2.0
+BOARD=${FX_BOARD:-1003}; R=${FX_RUN:-/var/run/fx-wifi}
+UCI="uci${FX_CONF:+ -c $FX_CONF}"
+# OpenWrt's own hostapd when present (/opt/owrt-wpad, package wpad-mbedtls): with Qualcomm's build the AP sent
+# at 20 MHz only, whatever the channel width (it does not hand the client's capabilities to mac80211 properly).
+# The first one present wins: 24.10's (hostapd 2.11+, knows Wi-Fi 7; brings its own libraries), then 23.05's (Wi-Fi 6
+# at most), then whatever "hostapd" the system has. /etc/fx/wifi-hostapd holds a folder name to force one.
+H=hostapd; HL=
+for h in $(cat /etc/fx/wifi-hostapd 2>/dev/null) /opt/owrt-wpad24 /opt/owrt-wpad; do
+	[ -x $h/hostapd ] && { H=$h/hostapd; [ -d $h/lib ] && HL=$h/lib; break; }
+done
+hapd() { if [ -n "$HL" ]; then LD_LIBRARY_PATH=$HL $H "$@"; else $H "$@"; fi; }
+# The wifi-device type in /etc/config/wireless: "mac80211", OpenWrt's name for a radio on the kernel's open Wi-Fi
+# stack, which this is. LuCI offers its full Wi-Fi settings only for that type, and it and iwinfo look a radio up
+# by a section name that starts with "radio": so the sections are radio0/radio1, as on any OpenWrt. An older
+# install of this port has type "fxopen" and Qualcomm's names wifi0/wifi1: "auto" renames those (migrate).
+# /lib/netifd/wireless has a handler for both type names (the same one).
+NTYPE=mac80211
+# The chip's place below /sys/devices (OpenWrt's "option path"). Table: PCI vendor:device ids of the chips known.
+CHIPS="0x17cb:0x1109"
+pcipath() {	# without a leading "platform/": iwinfo (23.05) drops that from the kernel's path before it compares
+	for p in /sys/bus/pci/devices/*; do
+		case " $CHIPS " in *" $(cat $p/vendor 2>/dev/null):$(cat $p/device 2>/dev/null) "*) readlink -f $p | sed 's|^/sys/devices/||; s|^platform/||'; return;; esac
+	done
+}
+phy() { ls /sys/class/ieee80211 2>/dev/null | head -1; }      # one phy holds both radios; its number grows with each reload
+MODS="michael_mic compat cfg80211 mac80211"
+
+load() {
+	mkdir -p $F
+	[ -s $F/board.bin ] || cp /lib/firmware/qcn9224/bdwlan.b$BOARD $F/board.bin
+	[ -s $F/regdb.bin ] || cp /lib/firmware/qcn9224/regdb.bin $F/regdb.bin
+	for m in $MODS; do
+		[ -d /sys/module/$m ] || insmod $M/$m.ko || { echo "could not load $m"; return 1; }
+	done
+	[ -d /sys/module/ath12k ] || insmod $M/ath12k.ko board_id=0x$BOARD $FX_ATH12K_ARGS || { echo "could not load ath12k"; return 1; }
+	i=0; while [ $i -lt 40 ] && [ -z "$(phy)" ]; do sleep 1; i=$((i+1)); done
+	PHY=$(phy); [ -n "$PHY" ] || { echo "no radio after 40 s"; dmesg | grep ath12k | tail -5; return 1; }
+	# The chip keeps its own rules for the country (from its board file); the system-wide country is what iwinfo,
+	# LuCI and other tools show. Set it to the settings' country, so they do not say "00" (needs wireless-regdb).
+	cc=$(uci -q get wireless.$(sections wifi-device | head -1).country); cc=${cc:-US}
+	iw reg get 2>/dev/null | grep -q "^country $cc:" || { iw reg set $cc 2>/dev/null; }
+	# LuCI asks /usr/sbin/hostapd what it can do: let the build that runs here answer (see fx-hostapd)
+	# (only where the running build is one under /opt: a userland with its own Wi-Fi 7 hostapd needs none of this)
+	[ -n "$HL" ] || [ "$H" != hostapd ] && for b in hostapd wpa_supplicant; do
+		[ -e /usr/sbin/$b ] && ! grep -q " /usr/sbin/$b " /proc/mounts && mount -o bind /usr/sbin/fx-hostapd /usr/sbin/$b 2>/dev/null
+	done
+	return 0
+}
+
+get() { $UCI -q get wireless.$1.$2; }
+sections() { $UCI -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=$1\$/\1/p"; }
+
+# Addresses: the chip gives a different placeholder on every load. Until the unit's real ones are read from
+# the modem's store, derive stable locally-administered ones from the LAN bridge's: 02:..:<radio><n>.
+mac_of() {	# radio index, network index
+	b=$(cat /sys/class/net/br-lan/address 2>/dev/null); b=${b:-02:00:00:00:00:01}
+	echo "02:$(echo $b | cut -d: -f2-5):$1$2"
+}
+
+bridge_of() { n=$(get $1 network); n=${n:-lan}; [ "$n" = lan ] && echo br-lan || echo br-$n; }
+
+# Centre channel of the 80 / 160 MHz block a 5 GHz channel sits in
+centre() {	# channel, width
+	c=$1
+	if [ $c -ge 149 ]; then base=149; else if [ $c -ge 100 ]; then base=100; else base=36; fi; fi
+	case $2 in
+	80)  echo $(( base + ((c - base) / 16) * 16 + 6 ));;
+	160) echo $(( base + ((c - base) / 32) * 32 + 14 ));;
+	esac
+}
+
+# What the radio can do, as hostapd capability flags. hostapd advertises only what its file names: with none the
+# AP offers the smallest aggregate (8 kB) and no short guard interval, LDPC or beamforming, and a fast client then
+# uploads at about 100 Mbit/s whatever its rate. Read from the driver (iw), so another radio needs no change here.
+# Tables: mask shift want flag ; want "n" = any value but 0, and %d in the flag becomes value + the number after n.
+HT_FLAGS="0x1 0 1 [LDPC]
+0x20 5 1 [SHORT-GI-20]
+0x40 6 1 [SHORT-GI-40]
+0x80 7 1 [TX-STBC]
+0x300 8 1 [RX-STBC1]
+0x300 8 2 [RX-STBC12]
+0x300 8 3 [RX-STBC123]
+0x800 11 1 [MAX-AMSDU-7935]
+0x1000 12 1 [DSSS_CCK-40]"
+VHT_FLAGS="0x3 0 1 [MAX-MPDU-7991]
+0x3 0 2 [MAX-MPDU-11454]
+0x10 4 1 [RXLDPC]
+0x20 5 1 [SHORT-GI-80]
+0x40 6 1 [SHORT-GI-160]
+0x80 7 1 [TX-STBC-2BY1]
+0x700 8 n0 [RX-STBC-%d]
+0x800 11 1 [SU-BEAMFORMER]
+0x1000 12 1 [SU-BEAMFORMEE]
+0xe000 13 n1 [BF-ANTENNA-%d]
+0x70000 16 n1 [SOUNDING-DIMENSION-%d]
+0x80000 19 1 [MU-BEAMFORMER]
+0x100000 20 1 [MU-BEAMFORMEE]
+0x200000 21 1 [VHT-TXOP-PS]
+0x400000 22 1 [HTC-VHT]
+0x3800000 23 n0 [MAX-A-MPDU-LEN-EXP%d]
+0x10000000 28 1 [RX-ANTENNA-PATTERN]
+0x20000000 29 1 [TX-ANTENNA-PATTERN]"
+flags() {	# capability word, table -> the flags in one string
+	echo "$2" | while read mask sh want flag; do
+		case " $CAPS_SKIP " in *" $(echo "$flag" | tr -d '[]' | sed 's/-%d//') "*) continue;; esac
+		v=$(( ($1 & mask) >> sh ))
+		case $want in
+		n*) [ $v != 0 ] && printf "$flag" $((v + ${want#n}));;
+		*)  [ $v = $want ] && printf "$flag";;
+		esac
+	done
+}
+bandinfo() {	# 2|5 -> that band's part of "iw phy info" (2.4 GHz is Band 1, 5 GHz Band 2)
+	[ $1 = 5 ] && b=2 || b=1
+	iw phy ${PHY:-$(phy)} info 2>/dev/null | awk -v b="Band $b:" '/^\tBand [0-9]+:/{on=($0 ~ b)} on'
+}
+
+# Per-network settings handed to hostapd as they are. Table: uci option | hostapd lines when set (%s = the value;
+# several lines split by ";") | kind (bool: written when the option is 1; val: written with its value).
+# OpenWrt's names, so LuCI, the Aeolus agent and a hand-edited /etc/config/wireless mean the same here.
+IFACE_OPTS="maxassoc|max_num_sta=%s|val
+dtim_period|dtim_period=%s|val
+max_inactivity|ap_max_inactivity=%s|val
+ieee80211k|rrm_neighbor_report=1;rrm_beacon_report=1|bool
+rrm_neighbor_report|rrm_neighbor_report=1|bool
+rrm_beacon_report|rrm_beacon_report=1|bool
+rnr|rnr=1|bool
+ieee80211v|bss_transition=1|bool
+bss_transition|bss_transition=1|bool
+wnm_sleep_mode|wnm_sleep_mode=1|bool
+time_advertisement|time_advertisement=%s|val
+time_zone|time_zone=%s|val
+proxy_arp|proxy_arp=1|bool
+multicast_to_unicast_all|multicast_to_unicast=1|bool
+multicast_to_unicast|multicast_to_unicast=1|bool
+disassoc_low_ack|disassoc_low_ack=%s|val
+skip_inactivity_poll|skip_inactivity_poll=%s|val
+uapsd|uapsd_advertisement_enabled=%s|val
+ieee80211w|ieee80211w=%s|val"
+opts() {	# section, table -> hostapd lines
+	echo "$2" | while IFS='|' read o lines kind; do
+		v=$(get $1 $o); [ -n "$v" ] || continue
+		[ $kind = bool ] && [ "$v" != 1 ] && continue
+		echo "$lines" | tr ';' '\n' | while read l; do printf "$l\n" "$v"; done
+	done
+}
+# The same for a radio.
+DEV_OPTS="beacon_int|beacon_int=%s|val
+noscan|noscan=1|bool"
+# A list option's values (or a plain option's one value), one per line. uci puts a list value that holds a space
+# in single quotes (and writes a quote inside it as '\''): taken off again here, so the value is as it was set.
+list() {	# section, option
+	$UCI -q -d '
+' get wireless.$1.$2 2>/dev/null | sed "/[ 	]/{/^'.*'\$/{s/^'//;s/'\$//;s/'\\\\''/'/g}}"
+}
+# "list hostapd_options" on a radio and "list hostapd_bss_options" on a network: any hostapd line, written last
+# so that it wins over what this script wrote (OpenWrt's own way to reach what has no option of its own).
+passthrough() { list $1 $2 | grep "="; }
+
+# What this script can be asked for. Everything it reads is named here or in the tables above; "check" reports
+# any other option, so a setting is carried out or named, never dropped in silence. A new option = a new word
+# here (and its lines below) or a new table row.
+#   channels, acs_exclude_dfs: they steer an automatic channel choice, which this build has not ("check" says so
+#   for "channel auto"); with a fixed channel they have nothing to do, as on any OpenWrt.
+DEV_KNOWN="type path phy band hwmode channel channels acs_exclude_dfs htmode country disabled txpower be caps caps_skip he_bss_color reconf hostapd_options"
+IFACE_KNOWN="device mode ssid network encryption key ifname disabled hidden isolate sae sae_password sae_pwe nasid ieee80211r mobility_domain ft_over_ds ft_psk_generate_local reassociation_deadline r0_key_lifetime r1_key_holder pmk_r1_push r0kh r1kh macfilter maclist hostapd_bss_options"
+ENC_KNOWN="none psk psk-mixed psk2 sae sae-mixed"	# OpenWrt's names for the kinds of network made here
+CIPHER_KNOWN="ccmp aes"				# after a "+": both mean CCMP, the one cipher set
+WIDTHS="20 40 80 160"
+known() { echo " $1 $(echo "$2" | cut -d'|' -f1 | tr '\n' ' ') "; }
+optnames() { $UCI -q show wireless.$1 | sed -n "s/^wireless\.$1\.\([^=]*\)=.*/\1/p"; }
+
+# The kind of network a section asks for (one of ENC_KNOWN); fails for a kind this script cannot make.
+# The older "option sae 1" on a psk2 network means WPA2+WPA3.
+enc_of() {	# network section
+	q_e=$(get $1 encryption); q_e=${q_e%%+*}; q_e=${q_e:-none}
+	[ "$(get $1 sae)" = 1 ] && [ "$q_e" = psk2 ] && q_e=sae-mixed
+	case " $ENC_KNOWN " in *" $q_e "*) echo $q_e;; *) return 1;; esac
+}
+# Why a network cannot be made as asked; nothing when it can. Such a network is left out: before this check an
+# unknown kind of encryption (an enterprise network, OWE) came up as a WPA2 network with a password.
+refusal() {	# network section
+	q_m=$(get $1 mode); [ -z "$q_m" ] || [ "$q_m" = ap ] || { echo "mode '$q_m': only access points (ap) are made here"; return; }
+	q_e=$(enc_of $1) || { echo "encryption '$(get $1 encryption)': this script makes $(echo $ENC_KNOWN | sed 's/ /, /g') only"; return; }
+	q_k=$(get $1 key); q_n=${#q_k}
+	case $q_e in
+	none) ;;
+	sae) [ $q_n -ge 1 ] || [ -n "$(list $1 sae_password)" ] || echo "key: a WPA3 network needs a password";;
+	*) [ $q_n -ge 8 ] && [ $q_n -le 63 ] || echo "key: a password of 8 to 63 characters is needed (this one has $q_n)";;
+	esac
+}
+notes_dev() {	# radio section
+	q_k=$(known "$DEV_KNOWN" "$DEV_OPTS")
+	for q_o in $(optnames $1); do case "$q_k" in *" $q_o "*) ;; *) echo "ignored: $1.$q_o: not an option this script knows";; esac; done
+	case "$(get $1 channel)" in ''|auto|0) echo "ignored: $1.channel: this build cannot choose a channel itself; a fixed one is used (149 on 5 GHz, 6 on 2.4 GHz)";; esac
+	q_w=$(get $1 htmode | tr -dc 0-9); case " $WIDTHS " in *" ${q_w:-20} "*) ;; *) echo "ignored: $1.htmode: a width of $q_w MHz is not one of $WIDTHS";; esac
+}
+notes_iface() {	# network section
+	q_k=$(known "$IFACE_KNOWN" "$IFACE_OPTS")
+	for q_o in $(optnames $1); do case "$q_k" in *" $q_o "*) ;; *) echo "ignored: $1.$q_o: not an option this script knows";; esac; done
+	[ "$(get $1 disabled)" = 1 ] && return
+	q_r=$(refusal $1); [ -n "$q_r" ] && { echo "refused: $1: $q_r"; return; }
+	q_c=$(get $1 encryption); case "$q_c" in *+*) for q_o in $(echo "${q_c#*+}" | tr '+' ' '); do
+		case " $CIPHER_KNOWN " in *" $q_o "*) ;; *) echo "ignored: $1.encryption: the cipher '$q_o' is not set; CCMP (AES) is the one used";; esac
+	done;; esac
+	[ "$(get $1 ieee80211r)" = 1 ] && [ "$(enc_of $1)" = none ] && echo "ignored: $1.ieee80211r: fast roaming needs a network with a password"
+	case "$(get $1 macfilter)" in ''|disable|none|allow|deny) ;; *) echo "ignored: $1.macfilter: '$(get $1 macfilter)' is not one of allow, deny, disable";; esac
+}
+notes() {	# radio section: it and its networks
+	notes_dev $1
+	for q_s in $(sections wifi-iface); do [ "$(get $q_s device)" = "$1" ] && notes_iface $q_s; done
+}
+check() {
+	$UCI -q show wireless >/dev/null || { echo "refused: wireless: the settings cannot be read"; return 2; }
+	q_all=$(for q_d in $(sections wifi-device); do notes $q_d; done
+		for q_s in $(sections wifi-iface); do
+			q_d=$(get $q_s device); [ "$($UCI -q get wireless.$q_d)" = wifi-device ] || echo "refused: $q_s: its radio '$q_d' is not in the settings"
+		done)
+	[ -n "$q_all" ] || return 0
+	echo "$q_all"
+	echo "$q_all" | grep -q "^refused:" && return 2
+	return 1
+}
+warn() { echo "fx-wifi: $*" >&2; [ -n "$FX_CONF" ] || logger -t fx-wifi "$*" 2>/dev/null; }
+
+# The WPA3 passwords of a network: its "sae_password" list when there is one, else its key.
+sae_pw() {	# network section, key
+	p_l=$(list $1 sae_password); [ -n "$p_l" ] || p_l=$2
+	echo "$p_l" | sed 's/^/sae_password=/'
+}
+# Fast roaming (802.11r): the lines, their defaults and their order as OpenWrt's own script has them, so that this
+# router and OpenWrt access points with the same network name and password hand clients over to each other.
+# Not written: ft_iface (an OpenWrt addition to hostapd; without it hostapd uses the bridge named above, which is
+# the same thing here). Key holders given by a file come through hostapd_bss_options, after these lines.
+ft_lines() {	# network section, key
+	f_md=$(get $1 mobility_domain); [ -n "$f_md" ] || f_md=$(echo "$(get $1 ssid)" | md5sum | head -c 4)
+	echo "mobility_domain=$f_md"
+	f_gl=$(get $1 ft_psk_generate_local); f_gl=${f_gl:-1}; echo "ft_psk_generate_local=$f_gl"
+	f_o=$(get $1 ft_over_ds); echo "ft_over_ds=${f_o:-0}"
+	# 20000 as OpenWrt's present scripts have it (the older ones: 1000, which slow clients do not always meet)
+	f_o=$(get $1 reassociation_deadline); echo "reassociation_deadline=${f_o:-20000}"
+	[ "$f_gl" = 0 ] || return 0
+	f_r0=$(list $1 r0kh | tr ' ' '\n'); f_r1=$(list $1 r1kh | tr ' ' '\n')
+	[ -n "$f_r0" ] && [ -n "$f_r1" ] || {
+		f_k=$(printf %s "$f_md/$2" | md5sum | cut -d' ' -f1)
+		f_r0="ff:ff:ff:ff:ff:ff,*,$f_k"; f_r1="00:00:00:00:00:00,00:00:00:00:00:00,$f_k"
+	}
+	f_o=$(get $1 r1_key_holder); [ -n "$f_o" ] && echo "r1_key_holder=$f_o"
+	f_o=$(get $1 r0_key_lifetime); echo "r0_key_lifetime=${f_o:-10000}"
+	f_o=$(get $1 pmk_r1_push); echo "pmk_r1_push=${f_o:-0}"
+	echo "$f_r0" | tr ',' ' ' | sed 's/^/r0kh=/'; echo "$f_r1" | tr ',' ' ' | sed 's/^/r1kh=/'
+}
+# Which devices may join, by address (macfilter allow | deny with the list maclist): hostapd reads them from a file.
+acl_lines() {	# network section, interface name
+	a_f=$R/$2.maclist
+	case "$(get $1 macfilter)" in
+	allow) echo "macaddr_acl=1"; echo "accept_mac_file=$a_f";;
+	deny)  echo "macaddr_acl=0"; echo "deny_mac_file=$a_f";;
+	*) rm -f $a_f; return 0;;
+	esac
+	list $1 maclist | tr ' ' '\n' | grep . > $a_f; chmod 600 $a_f
+}
+# OpenWrt's per-network "multicast_to_unicast" is two things on its present scripts, and both here: hostapd's own
+# setting (the table above: frames to a group or to everyone go to each client on its own, at its own rate) and a
+# switch of the interface's bridge port (the same for groups the bridge has learned). netifd sets the switch on the
+# bridges it makes; the bridges of the tunnels are not netifd's, so it is set here, after the interface is in its
+# bridge. Not set = the switch is left as it is.
+ports() {	# radio section
+	[ -f $R/$1.ports ] && while read p_i p_v; do
+		[ -n "$p_v" ] && [ -w ${FX_SYS:-/sys}/class/net/$p_i/brport/multicast_to_unicast ] && echo $p_v > ${FX_SYS:-/sys}/class/net/$p_i/brport/multicast_to_unicast
+	done < $R/$1.ports
+	return 0
+}
+
+radio_conf() {	# device section -> $R/<dev>.conf ; prints the first interface name, nothing if no network
+	d=$1; r=$(echo $d | tr -dc 0-9); r=${r:-0}; c=$R/$d.conf; : > $c; chmod 600 $c
+	ch=$(get $d channel); ht=$(get $d htmode); hw=$(get $d hwmode); cc=$(get $d country); cc=${cc:-US}
+	# Which band: OpenWrt's own option (band '2g'/'5g', what LuCI writes), else the older hwmode (11a...), else the
+	# channel, else the radio's place (the second radio of this chip is the 5 GHz one).
+	case "$(get $d band)" in 5g) band=5;; 2g) band=2;; *) case "$hw" in *a) band=5;; *g|*b) band=2;; *) [ $r -ge 1 ] && band=5 || band=2;; esac;; esac
+	case "$ch" in ''|auto|0) ch=;; esac
+	[ -n "$ch" ] && { [ "$ch" -gt 14 ] && band=5 || band=2; }
+	# no channel picked ("auto"): a fixed, radar-free default (there is no automatic choice in this build)
+	[ -n "$ch" ] || { [ $band = 5 ] && ch=149 || ch=6; }
+	w=$(echo "$ht" | tr -dc 0-9); w=${w:-20}; [ $band = 2 ] && [ $w -gt 40 ] && w=20
+	[ -n "$FX_MAXW" ] && [ $w -gt $FX_MAXW ] && w=$FX_MAXW
+	n=0; first=
+	for s in $(sections wifi-iface); do
+		[ "$(get $s device)" = "$d" ] || continue
+		[ "$(get $s disabled)" = 1 ] && continue
+		[ -z "$(refusal $s)" ] || continue	# "check" and the log say why
+		name=$(get $s ifname); [ -n "$name" ] || { [ $n = 0 ] && name=ath$r || name=ath$r$n; }
+		[ $n = 0 ] && { : > $R/$d.ifs; : > $R/$d.ports; }
+		echo $name >> $R/$d.ifs; echo "$name $(get $s multicast_to_unicast)" >> $R/$d.ports
+		if [ $n = 0 ]; then
+			first=$name; h40=; hc=; vc=; bi=
+			CAPS_SKIP=$(get $d caps_skip)	# flag names to leave out, e.g. "SU-BEAMFORMER MU-BEAMFORMER"
+			if [ "$(get $d caps)" != 0 ]; then
+				bi=$(bandinfo $band)
+				hc=$(echo "$bi" | sed -n 's/^\t*Capabilities: \(0x[0-9a-f]*\).*/\1/p' | head -1)
+				vc=$(echo "$bi" | sed -n 's/^\t*VHT Capabilities (\(0x[0-9a-f]*\)).*/\1/p' | head -1)
+			fi
+			{
+				echo "interface=$name"; echo "driver=nl80211"; echo "ctrl_interface=$R/ctrl"
+				echo "country_code=$cc"; echo "ieee80211d=1"; echo "channel=$ch"
+				echo "ieee80211n=1"; echo "ieee80211ax=1"; echo "wmm_enabled=1"
+				# Wi-Fi 6 settings as OpenWrt's own mac80211 script writes them. hostapd's defaults leave HE
+				# beamforming and the BSS colour off; colour goes with he_spr_sr_control (colour alone has
+				# cost weak HE clients their uplink on other Qualcomm radios).
+				if [ -n "$bi" ]; then
+					for x in "SU Beamformer:he_su_beamformer:SU-BEAMFORMER" "SU Beamformee:he_su_beamformee:SU-BEAMFORMEE" "MU Beamformer:he_mu_beamformer:MU-BEAMFORMER"; do
+						t=${x%%:*}; x=${x#*:}
+						case " $CAPS_SKIP " in *" ${x#*:} "*) continue;; esac
+						echo "$bi" | grep -q "^[[:space:]]*$t\$" && echo "${x%%:*}=1"
+					done
+					col=$(get $d he_bss_color); [ -n "$col" ] || col=$(( 0x$(mac_of 0 0 | cut -d: -f5) % 63 + 1 ))
+					[ "$col" != 0 ] && { echo "he_bss_color=$col"; echo "he_spr_sr_control=3"; }
+					echo "he_default_pe_duration=4"; echo "he_rts_threshold=1023"
+				fi
+				if [ $band = 5 ]; then
+					echo "hw_mode=a"; echo "ieee80211ac=1"; echo "ieee80211h=1"
+					if [ $w -ge 40 ]; then
+						[ $ch -ge 149 ] && b0=149 || b0=36; [ $ch -ge 100 ] && [ $ch -lt 149 ] && b0=100
+						[ $(( ((ch - b0) / 4) % 2 )) = 0 ] && h40="[HT40+]" || h40="[HT40-]"
+					fi
+					[ -n "$vc" ] && echo "vht_capab=$(flags $vc "$VHT_FLAGS")"
+					case $w in
+					80)  x=1; y=$(centre $ch 80);;
+					160) x=2; y=$(centre $ch 160);;
+					*)   x=0; y=;;
+					esac
+					echo "vht_oper_chwidth=$x"; echo "he_oper_chwidth=$x"
+					[ -n "$y" ] && { echo "vht_oper_centr_freq_seg0_idx=$y"; echo "he_oper_centr_freq_seg0_idx=$y"; }
+				else
+					echo "hw_mode=g"
+					[ $w = 40 ] && { [ $ch -le 7 ] && h40="[HT40+]" || h40="[HT40-]"; }
+				fi
+				hf=; [ -n "$hc" ] && hf=$(flags $hc "$HT_FLAGS"); [ $w -ge 40 ] || hf=$(echo "$hf" | sed 's/\[SHORT-GI-40\]//; s/\[DSSS_CCK-40\]//')
+				[ -n "$h40$hf" ] && echo "ht_capab=$h40$hf"
+				if [ "$(get $d be)" != 0 ] && [ -z "$FX_NO_BE" ] && { [ $H = hostapd ] || hapd -v11be >/dev/null 2>&1; }; then
+					echo "ieee80211be=1"
+					[ $band = 5 ] && { echo "eht_oper_chwidth=$x"; [ -n "$y" ] && echo "eht_oper_centr_freq_seg0_idx=$y"; }
+				fi
+				opts $d "$DEV_OPTS"
+				passthrough $d hostapd_options
+			} >> $c
+		else
+			echo "" >> $c; echo "bss=$name" >> $c
+		fi
+		{
+			echo "bssid=$(mac_of $r $n)"
+			echo "ssid=$(get $s ssid)"
+			echo "bridge=$(bridge_of $s)"
+			[ "$(get $s hidden)" = 1 ] && echo "ignore_broadcast_ssid=1"
+			[ "$(get $s isolate)" = 1 ] && echo "ap_isolate=1"
+			e=$(enc_of $s); k=$(get $s key)
+			# OpenWrt's encryption names (what LuCI writes): sae = WPA3 only, sae-mixed = WPA2+WPA3, psk2 = WPA2,
+			# psk-mixed / psk = with the old WPA too; a cipher after a "+" is not read: CCMP always. A network of
+			# any other kind does not get here (see refusal).
+			ft=; [ "$(get $s ieee80211r)" = 1 ] && [ "$e" != none ] && ft=1
+			pwe=$(get $s sae_pwe); pwe=${pwe:-2}
+			case "$e" in
+			none) ;;
+			sae)
+				echo "wpa=2"; echo "rsn_pairwise=CCMP"; echo "wpa_key_mgmt=SAE${ft:+ FT-SAE}"; sae_pw $s "$k"
+				echo "ieee80211w=2"; echo "sae_pwe=$pwe";;
+			sae-mixed)
+				echo "wpa=2"; echo "rsn_pairwise=CCMP"; echo "wpa_passphrase=$k"
+				echo "wpa_key_mgmt=WPA-PSK SAE${ft:+ FT-PSK FT-SAE}"; sae_pw $s "$k"; echo "ieee80211w=1"; echo "sae_pwe=$pwe";;
+			psk-mixed|psk)
+				echo "wpa=3"; echo "wpa_pairwise=CCMP"; echo "rsn_pairwise=CCMP"; echo "wpa_passphrase=$k"; echo "wpa_key_mgmt=WPA-PSK${ft:+ FT-PSK}";;
+			psk2)
+				echo "wpa=2"; echo "rsn_pairwise=CCMP"; echo "wpa_passphrase=$k"; echo "wpa_key_mgmt=WPA-PSK${ft:+ FT-PSK}";;
+			esac
+			# the name this access point gives itself to the others: the one set, else (fast roaming needs one)
+			# its own address without the colons, as OpenWrt does
+			nas=$(get $s nasid); [ -n "$nas" ] || { [ -n "$ft" ] && nas=$(mac_of $r $n | tr -d :); }
+			[ -n "$nas" ] && echo "nas_identifier=$nas"
+			opts $s "$IFACE_OPTS"
+			[ -n "$ft" ] && ft_lines $s "$k"
+			acl_lines $s $name
+			passthrough $s hostapd_bss_options
+		} >> $c
+		n=$((n+1))
+	done
+	[ -n "$first" ] && echo $first || rm -f $c $R/$d.ifs $R/$d.ports
+}
+
+# One radio's networks off: its hostapd and the interfaces it made.
+radio_down() {	# device section
+	[ -f $R/$1.pid ] && { kill $(cat $R/$1.pid) 2>/dev/null; rm -f $R/$1.pid; sleep 1; }
+	for i in $(cat $R/$1.ifs 2>/dev/null); do
+		[ -d /sys/class/net/$i/phy80211 ] && iw dev $i del 2>/dev/null
+	done
+	rm -f $R/$1.ifs $R/$1.ports
+}
+
+down() {
+	for d in $(sections wifi-device); do radio_down $d; done
+	for p in $R/*.pid; do [ -f $p ] && kill $(cat $p) 2>/dev/null; rm -f $p; done
+	for i in $(ls /sys/class/net | grep -E '^ath[0-9]+$'); do
+		[ -d /sys/class/net/$i/phy80211 ] && iw dev $i del 2>/dev/null
+	done
+}
+
+# One radio's networks on. Returns 0 when its hostapd is on air (or checking for radar), 2 when the radio has
+# no enabled network, 1 when it could not start (the reason is printed).
+radio_up() {	# device section
+	d=$1; r=$(echo $d | tr -dc 0-9); r=${r:-0}; ok=; first=
+	[ "$(get $d disabled)" = 1 ] && return 2
+	notes $d | while IFS= read -r l; do warn "$l"; done	# what is not carried out as written, once, to the log
+	# widest first: a width the driver refuses on that channel (160 MHz over radar channels, on this
+	# driver) steps down to the next one
+	for FX_MAXW in 320 80 40 20; do
+		first=$(radio_conf $d); [ -n "$first" ] || break
+		[ -d /sys/class/net/$first ] || iw phy $PHY interface add $first type __ap || { echo "$d: could not make $first"; break; }
+		ip link set $first address $(mac_of $r 0)
+		: > /tmp/fx-hostapd-$d.log
+		hapd -B -P $R/$d.pid -f /tmp/fx-hostapd-$d.log $R/$d.conf </dev/null >/dev/null 2>&1
+		# it goes to the background before the channel is set up: ask it for the outcome
+		# (OpenWrt's build logs nothing). ENABLED = on air, DFS = radar check running, up in a minute.
+		i=0; while [ $i -lt 10 ]; do
+			sleep 1; i=$((i+1))
+			[ -f $R/$d.pid ] && kill -0 $(cat $R/$d.pid) 2>/dev/null || break
+			st=$(hostapd_cli -p $R/ctrl -i $first status 2>/dev/null | sed -n 's/^state=//p')
+			case "$st" in ENABLED|DFS) ok=1; break;; DISABLED) break;; esac
+		done
+		[ -n "$ok" ] && break
+		[ -f $R/$d.pid ] && kill $(cat $R/$d.pid) 2>/dev/null; rm -f $R/$d.pid; sleep 1
+		grep -q "width" $R/$d.conf || break
+	done
+	FX_MAXW=
+	[ -n "$first" ] || return 2
+	[ -n "$ok" ] || { echo "$d: hostapd did not start (see /tmp/fx-hostapd-$d.log)"; return 1; }
+	tp=$(get $d txpower); [ -n "$tp" ] && iw dev $first set txpower fixed $((tp * 100)) 2>/dev/null
+	return 0
+}
+
+# the driver's own first interface is not used: networks get the names and addresses given here
+stray() {
+	for i in $(ls /sys/class/net); do
+		[ -d /sys/class/net/$i/phy80211 ] && case $i in wlan*) iw dev $i del 2>/dev/null;; esac
+	done
+}
+
+up() {
+	rm -f /var/run/fx-wifi-unloaded
+	load || return 1
+	mkdir -p $R; chmod 700 $R
+	down; stray
+	for d in $(sections wifi-device); do radio_up $d; done
+	sleep 2
+	/usr/sbin/fx-wifi-bridge
+	for d in $(sections wifi-device); do ports $d; done
+	status
+}
+
+# One radio alone, as netifd asks for it (/lib/netifd/wireless/mac80211.sh). Radios start one at a time: they
+# share one phy and one driver load.
+LOCK=/var/run/fx-wifi.lock; OFF=/var/run/fx-wifi-unloaded
+up1() {
+	[ -e $OFF ] && { echo "$1: the driver was unloaded on purpose (fx-wifi-open up brings it back)"; return 1; }
+	lock $LOCK
+	load && { mkdir -p $R; chmod 700 $R; radio_down $1; stray; radio_up $1; }; rc=$?
+	[ $rc = 0 ] && { sleep 1; /usr/sbin/fx-wifi-bridge $(cat $R/$1.ifs 2>/dev/null); ports $1; }
+	lock -u $LOCK
+	return $rc
+}
+down1() { lock $LOCK; radio_down $1; lock -u $LOCK; }
+
+status() {
+	lsmod | grep -E "^(ath12k|mac80211|cfg80211|compat|michael_mic) " | awk '{print $1}' | tr '\n' ' '; echo
+	for i in $(ls /sys/class/net | grep -E '^ath[0-9]+$'); do
+		[ -d /sys/class/net/$i/phy80211 ] || continue
+		echo "$i: $(iw dev $i info | sed -n 's/^\tssid //p') | $(iw dev $i info | grep -o 'channel [0-9]* ([0-9]* MHz), width: [0-9]* MHz') | $(iw dev $i station dump | grep -c ^Station) clients | $(basename $(readlink /sys/class/net/$i/master 2>/dev/null) 2>/dev/null)"
+	done
+}
+
+# First start on the open driver (no /etc/config/wireless yet; Qualcomm's detection cannot run here): both radios,
+# one name, the key in /etc/fx/wifi-key. Same layout as fx-wifi-up made, so either driver reads it.
+# radio | hwmode | channel | htmode
+DEFRADIOS="radio0|11beg|6|
+radio1|11bea|149|HT40"
+defconf() {
+	grep -q wifi-device /etc/config/wireless 2>/dev/null && return 0
+	mkdir -p /etc/fx; [ -s /etc/fx/wifi-key ] || { echo "fx-$(head -c 6 /dev/urandom | hexdump -v -e '/1 "%02x"')" > /etc/fx/wifi-key; chmod 600 /etc/fx/wifi-key; }
+	: > /etc/config/wireless
+	echo "$DEFRADIOS" | while IFS='|' read r hw ch ht; do
+		uci -q batch <<EOT
+set wireless.$r=wifi-device
+set wireless.$r.type='$NTYPE'
+set wireless.$r.reconf='0'
+set wireless.$r.band='$( [ "${hw%a}" != "$hw" ] && echo 5g || echo 2g )'
+set wireless.$r.channel='$ch'
+set wireless.$r.hwmode='$hw'
+set wireless.$r.disabled='0'
+EOT
+		[ -n "$ht" ] && uci set wireless.$r.htmode="$ht"
+		v=$(uci add wireless wifi-iface)
+		uci set wireless.$v.device="$r"; uci set wireless.$v.network='lan'; uci set wireless.$v.mode='ap'
+		uci set wireless.$v.ssid='FX4200-OpenWrt'; uci set wireless.$v.encryption='psk2+ccmp'
+		uci set wireless.$v.key="$(cat /etc/fx/wifi-key)"; uci set wireless.$v.disabled='0'
+		uci set wireless.$v.sae='1'; uci add_list wireless.$v.sae_password="$(cat /etc/fx/wifi-key)"
+		uci set wireless.$v.ieee80211w='1'; uci set wireless.$v.sae_pwe='2'
+		uci set wireless.$v.ieee80211k='1'; uci set wireless.$v.bss_transition='1'     # roaming help for clients (neighbour list, move requests)
+	done
+	uci commit wireless
+}
+# Older installs: wifi-device sections not called radio<N> get that name (N = their place in the file), and the
+# networks that point at them follow. Says "changed" when it renamed something.
+migrate() {
+	i=0; for d in $(sections wifi-device); do
+		case "$d" in radio[0-9]*) ;; *)
+			n=radio$i; while uci -q get wireless.$n >/dev/null; do i=$((i+1)); n=radio$i; done
+			for v in $(sections wifi-iface); do [ "$(get $v device)" = "$d" ] && uci set wireless.$v.device=$n; done
+			uci rename wireless.$d=$n; echo changed;;
+		esac
+		i=$((i+1))
+	done
+}
+case "$1" in
+load) load;;
+up) up;;
+down) down;;
+up1) up1 "$2";;
+down1) down1 "$2";;
+unload)	# netifd restarts a radio whose hostapd went away: tell up1 the driver is being taken out on purpose
+	touch $OFF; down; [ -d /sys/module/ath12k ] && rmmod ath12k;;
+conf) mkdir -p $R; chmod 700 $R; for d in $(sections wifi-device); do notes $d >&2; radio_conf $d; done;;
+check) check; exit $?;;
+ports) for d in ${2:-$(sections wifi-device)}; do ports $d; done;;
+auto)	[ -e /etc/fx/wifi-open-off ] && exit 0; defconf
+	# Normally netifd runs the radios (wifi, LuCI and "ubus call network.wireless" then work as on any OpenWrt):
+	# make the settings its kind, ask it, and only start them here if it has not within 90 s.
+	if [ -x /lib/netifd/wireless/$NTYPE.sh ] && [ ! -e /etc/fx/wifi-direct ]; then
+		pp=$(pcipath)
+		ch=; [ -n "$(migrate)" ] && ch=1
+		for d in $(sections wifi-device); do [ "$(get $d type)" = $NTYPE ] || { uci set wireless.$d.type=$NTYPE; ch=1; }
+			# where the chip sits: how iwinfo and LuCI find the radio behind "radioN" (both radios are one chip)
+			[ -z "$pp" ] || [ "$(get $d path)" = "$pp" ] || { uci set wireless.$d.path="$pp"; ch=1; }
+			[ -n "$(get $d band)" ] || { case "$(get $d hwmode)" in *a) b=5g;; *) b=2g;; esac; uci set wireless.$d.band=$b; ch=1; }
+			# netifd would otherwise ask a running radio to "reconfigure in place" (setup again, no teardown): this
+			# handler restarts hostapd instead, netifd sees its watched program die, reports "setup failed" and
+			# starts the radio a second time. reconf 0 = a settings change is a plain stop and start.
+			[ "$(get $d reconf)" = 0 ] || { uci set wireless.$d.reconf=0; ch=1; }
+		done
+		[ -n "$ch" ] && uci commit wireless
+		rm -f $OFF
+		ubus call network reload; /sbin/wifi up >/dev/null 2>&1
+		i=0; while [ $i -lt 90 ]; do
+			sleep 3; i=$((i+3)); pidof hostapd >/dev/null && { sleep 5; status; exit 0; }
+		done
+		logger -t fx-wifi "netifd did not start the radios in 90 s: starting them directly"
+	fi
+	up;;
+status|"") status;;
+*) echo "usage: fx-wifi-open up|down|unload|status|load|auto|conf|check"; exit 1;;
+esac

@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-pagestamp: gives LuCI's page files a new address tag, so that every browser fetches them anew.
+#
+# Why: LuCI asks for its page files (view/..., the Overview's boxes) as "<file>.js?v=<tag>", and takes the tag from
+# the address of its own luci.js in the header template, where it is the LuCI package's version. uhttpd sends the
+# files with a date but no lifetime, so a browser works a lifetime out from the file's age: a file dated at the
+# image's build can stay in a browser for months. Change a page file without a new LuCI package and the address
+# stays the same: people go on seeing the old page until they force a reload.
+# fx-pagestamp adds a part of its own to that tag ("<LuCI's version>_<stamp>"), or renews it.
+#
+# Run it after any change to a file under /www/luci-static (the image build runs it too).
+# Usage: fx-pagestamp [stamp]   stamp: letters, digits, dot and dash; default fx-<seconds since 1970>
+#        fx-pagestamp show      prints the tag in use
+# ROOT=<folder> works on an unpacked root file system instead of the running one.
+T=${ROOT:-}/usr/share/ucode/luci/template/header.ut
+[ -f "$T" ] || { echo "fx-pagestamp: no $T (is LuCI installed?)" >&2; exit 1; }
+now() { sed -n 's/.*\/luci\.js?v=\([^"]*\)".*/\1/p' "$T" | head -n 1; }
+old=$(now)
+[ -n "$old" ] || { echo "fx-pagestamp: $T does not name luci.js with a ?v= tag; nothing changed" >&2; exit 1; }
+[ "$1" = show ] && { echo "$old"; exit 0; }
+stamp=${1:-fx-$(date +%s)}
+case "$stamp" in ''|*[!A-Za-z0-9.-]*) echo "fx-pagestamp: the stamp may hold letters, digits, dot and dash only" >&2; exit 1;; esac
+new="${old%%_*}_$stamp"
+sed "s/\(\.js?v=\)$old\"/\1$new\"/g" "$T" > "$T.new" && [ "$(ROOT=; T=$T.new; now)" = "$new" ] ||
+	{ rm -f "$T.new"; echo "fx-pagestamp: could not set the tag; nothing changed" >&2; exit 1; }
+chmod 644 "$T.new" && mv "$T.new" "$T" && echo "page files are now asked for with ?v=$new"

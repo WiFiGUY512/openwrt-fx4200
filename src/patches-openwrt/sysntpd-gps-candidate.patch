@@ -1,0 +1,12 @@
+--- a/package/utils/busybox/files/sysntpd
++++ b/package/utils/busybox/files/sysntpd
+@@ -52,6 +52,9 @@
+ 
+ 	[ -z "$server" -a "$enable_server" = "0" ] && return
+ 
++	# A device with a clock of its own (a GPS receiver) can list it among the candidates: see /lib/fx/time.sh.
++	[ -r /lib/fx/time.sh ] && { . /lib/fx/time.sh; fx_time_start && return; }
++
+ 	procd_open_instance
+ 	procd_set_param command "$PROG" -n -N
+ 	if [ "$enable_server" = "1" ]; then

@@ -1,0 +1,227 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-speed: how fast the cellular connection is right now, kept beside the band choice and the carriers in use at
+# that moment, so that band choices can be compared by what they delivered at this spot.
+#   fx-speed run [down=SECONDS] [up=SECONDS] [mb=LIMIT] [streams=N]   measure now, print it, add it to the history
+#   fx-speed start [the same]   the same as a job for the web page (answers "started" at once)
+#   fx-speed show               JSON for the page: the history and the job's state
+#   fx-speed text               the history as a table
+#   fx-speed forget             empty the history
+# How it measures: several downloads at once from a server that sends as fast as it is asked, then several
+# uploads. The speed is not taken from the downloads but from the cellular device's own byte count, read each
+# second: the first seconds (the ramp) are left out, the rest is the speed. So the household's own traffic in
+# those seconds counts as speed too, which is right: it also went over the link.
+# What a reading is worth: it is taken on the router itself, so a very fast link can read lower here than from
+# a wired computer behind it (the "busy" figure says how hard the busiest core worked during the download: near
+# 100 means the router was the limit, not the link). Readings on one router compare well with each other, which is what they are for.
+# What it costs: plan data. At 500 Mbit/s five seconds are about 300 MB. "mb=" ends the download early.
+# Kept: one line a reading in /etc/fx/speed-history (flash, a short write a reading), the newest 200. A line holds
+# the time, the allowed band lists, the serving band and its width, the signal, the frequencies of the further
+# carriers the modem listed under load, the two speeds, the data used. Nothing that says where the router is.
+# Settings, each a line NAME=value in /etc/fx/speed.conf: DOWN_URL, UP_URL, STREAMS, DOWN, UP, MB. DOWN_URL and
+# UP_URL may each name several addresses with spaces between: a stream that is refused at one goes on to the
+# next, and the reading says which server delivered ("via"). The first one named by default refuses a download
+# of 100 MB (HTTP 403) and gives 50 MB, so a stream asks again and again until the time is over; and after
+# about 1.3 GB in half an hour it refused 50 MB (HTTP 429) for an hour and more, while small requests and
+# uploads went on working. Hence the others, which are a hoster's public test files. Any web server with a
+# large file, and one with a place to post to, will do; plain http, because the router's processor would be
+# the limit with https.
+CONF=${FXSPEED_CONF:-/etc/fx/speed.conf}
+conf() { local v; v=$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n 1); echo "${v:-$2}"; }
+num() { case "$1" in ''|*[!0-9]*) echo "$2";; *) echo "$1";; esac; }
+RUN=${FXSPEED_RUN:-/var/run/fx-speed}; KEEP=${FXSPEED_KEEP:-/etc/fx/speed-history}; LINES=200
+IF=${FXSPEED_IF:-wwan}
+RADIO=${FXSPEED_RADIO:-/usr/sbin/fx-radio json}; BAND=${FXSPEED_BAND:-/usr/sbin/fx-band show}
+DOWN_URL=$(conf DOWN_URL 'http://speed.cloudflare.com/__down?bytes=50000000 http://ash-speed.hetzner.com/1GB.bin http://hil-speed.hetzner.com/1GB.bin')
+UP_URL=$(conf UP_URL 'http://speed.cloudflare.com/__up')
+STREAMS=$(num "$(conf STREAMS)" 6); DOWN=$(num "$(conf DOWN)" 5); UP=$(num "$(conf UP)" 5); MB=$(num "$(conf MB)" 500)
+RAMP=2; UPFILE_MB=8
+
+ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+count() { cat /sys/class/net/$DEV/statistics/$1_bytes 2>/dev/null || echo 0; }
+# every core's counts so far, a line each: all time, idle time
+cpu() { awk '/^cpu[0-9]/ { print $1, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9, $5 + $6 }' /proc/stat; }
+say() { [ -n "$STATEFILE" ] && echo "working $*" > "$STATEFILE"; return 0; }
+val() { echo "$1" | jsonfilter -e "$2" 2>/dev/null | head -n 1; }
+list() { echo "$1" | jsonfilter -e "$2" 2>/dev/null | tr '\n' ',' | sed 's/,$//'; }
+# a value that may go into the history: digits, dots, commas, minus, letters; anything else is "-"
+clean() { case "$1" in ''|*[!A-Za-z0-9.,-]*) echo -;; *) echo "$1";; esac; }
+
+# why nothing passed: the last thing a stream said that names a fault, else the two usual reasons
+said() {
+	local e
+	e=$(cat $W/err.* 2>/dev/null | tr '\r' '\n' | grep -i "$FAULT" | tail -n 1 | tr -cd 'A-Za-z0-9 .:,_/-' | cut -c1-120)
+	case "$e" in
+	*' 429'*) echo "the speed server refuses for now (HTTP 429: too much was asked of it in a short time). Try again in some minutes";;
+	*) echo "${e:-the server did not answer, or the traffic went another way}${e:+ (the server is set in $CONF)}";;
+	esac
+}
+
+stop_all() {
+	local f
+	: > $W/stop
+	for f in $W/pid.*; do [ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
+}
+
+# what a stream says when the server or the way to it failed
+FAULT='error\|fail\|refused\|timed out\|unable\|not found'
+# measure rx|tx SECONDS MB NAME: sets RATE (kbit/s), USED (bytes), BUSY (% of the busiest core), VIA (the server
+# that delivered) and DEAD: how many streams ended with a fault. The bytes are counted on the device, so the household's traffic alone looks like a
+# slow reading when the server refuses every stream: DEAD tells the two apart.
+measure() {
+	local way=$1 secs=$2 cap=$(($3 * 1000000)) what=$4 i=0 t0 b0 t b ts= bs c0 c1 guard urls
+	[ $way = rx ] && urls=$DOWN_URL || urls=$UP_URL
+	rm -f $W/stop $W/pid.* $W/err.* $W/try.* $W/url.*
+	# uclient-fetch goes on fetching when nobody reads it or waits for it. So the streams are also ended by a
+	# guard of their own, a few seconds after the time is over, should this shell be killed before it ends them.
+	( sleep $((secs + 4)); stop_all; sleep 1; stop_all ) 2>/dev/null & guard=$!
+	while [ $i -lt $STREAMS ]; do
+		( set -- $urls; k=0
+		while [ ! -e $W/stop ] && [ -e /proc/$MAIN ]; do
+			eval "u=\${$((k % $# + 1))}"; echo "$u" > $W/url.$i
+			if [ $way = rx ]; then uclient-fetch -T 10 -O /dev/null "$u" 2>$W/try.$i &
+			else uclient-fetch -T 10 --post-file=$W/up.bin -O /dev/null "$u" 2>$W/try.$i &
+			fi
+			echo $! > $W/pid.$i
+			wait $!; rc=$?
+			# err.N stands while stream N's last try ended with a fault (the exit code does not say: it is 0
+			# after an HTTP error). Then the next address is tried at once; when all have been, a second is
+			# waited: a server that refuses must not be asked in a tight loop.
+			if tr '\r' '\n' < $W/try.$i | grep -qi "$FAULT"; then
+				cp $W/try.$i $W/err.$i; k=$((k + 1)); [ $((k % $#)) -ne 0 ] || sleep 1
+			else rm -f $W/err.$i; [ $rc -eq 0 ] || sleep 1
+			fi
+		done ) 2>/dev/null &
+		i=$((i + 1))
+	done
+	t0=$(ms); b0=$(count $way); t=$t0; b=$b0; c0=$(cpu)
+	while :; do
+		sleep 1; t=$(ms); b=$(count $way)
+		say "measuring the $what ($(( (t - t0) / 1000 )) of $secs s)"
+		if [ -z "$ts" ] && [ $((t - t0)) -ge $((RAMP * 1000)) ]; then
+			ts=$t; bs=$b; c0=$(cpu)
+			# the carriers in use while data flows: a modem joins more of them under load
+			[ $way = rx ] && { LOAD=$($RADIO 2>/dev/null); ts=$(ms); bs=$(count $way); c0=$(cpu); }
+		fi
+		[ $((t - t0)) -ge $((secs * 1000)) ] && break
+		[ $((b - b0)) -ge $cap ] && break
+	done
+	t=$(ms); b=$(count $way); c1=$(cpu)
+	[ -n "$ts" ] && [ $((t - ts)) -ge 500 ] || { ts=$t0; bs=$b0; }	# ended inside the ramp: all of it counts
+	DEAD=0; for i in $W/err.*; do [ -f "$i" ] && DEAD=$((DEAD + 1)); done
+	# which server delivered: the address of a stream whose last try did not fail
+	VIA=; for i in $W/url.*; do [ -f "$i" ] && [ ! -f "$W/err.${i##*.}" ] && { VIA=$(sed 's#^[a-z]*://##; s#[/:?].*##' "$i"); break; }; done
+	stop_all; sleep 1; stop_all
+	kill $guard 2>/dev/null; wait 2>/dev/null
+	RATE=$(( (b - bs) * 8 / (t - ts) )); USED=$(( $(count $way) - b0 ))
+	# the busiest core: one core at its limit holds a link back although the others idle
+	BUSY=$({ echo "$c0"; echo "$c1"; } | awk '$1 in a { d = $2 - a[$1]; if (d > 0) { u = 100 - ($3 - i[$1]) * 100 / d; if (u > m) m = u }; next }
+		{ a[$1] = $2; i[$1] = $3 } END { printf "%d", m }')
+}
+
+run() {
+	local a s J B lte nr nsa band width rsrp rsrq sinr joined t down up used busy via= why=
+	for a in "$@"; do
+		case "$a" in
+		down=*) DOWN=$(num "${a#down=}" x);; up=*) UP=$(num "${a#up=}" x);;
+		mb=*) MB=$(num "${a#mb=}" x);; streams=*) STREAMS=$(num "${a#streams=}" x);;
+		*) echo "fx-speed: not understood: $a" >&2; return 1;;
+		esac
+	done
+	case "$DOWN$UP$MB$STREAMS" in *x*) echo "fx-speed: a number is needed after down=, up=, mb= and streams=" >&2; return 1;; esac
+	[ "$DOWN" -le 30 ] && [ "$UP" -le 30 ] && [ "$STREAMS" -ge 1 ] && [ "$STREAMS" -le 16 ] && [ "$MB" -ge 1 ] || {
+		echo "fx-speed: at most 30 seconds each way, 1 to 16 streams, mb at least 1" >&2; return 1; }
+	[ "$DOWN" -eq 0 ] || [ "$DOWN" -gt $RAMP ] || DOWN=$((RAMP + 1))
+	[ "$UP" -eq 0 ] || [ "$UP" -gt $RAMP ] || UP=$((RAMP + 1))
+	[ "$DOWN" -gt 0 ] || [ "$UP" -gt 0 ] || { echo "fx-speed: nothing to measure" >&2; return 1; }
+
+	s=$(ubus call network.interface.$IF status 2>/dev/null)
+	[ "$(val "$s" '@.up')" = true ] || { echo "the cellular connection is not up"; return 3; }
+	DEV=${FXSPEED_DEV:-$(val "$s" '@.l3_device')}; DEV=${DEV:-$(uci -q get network.$IF.device)}
+	[ -r /sys/class/net/$DEV/statistics/rx_bytes ] || { echo "the cellular device ($DEV) is not there"; return 3; }
+	a=; [ -r /var/run/fx-band/state ] && read -r a s < /var/run/fx-band/state
+	[ "$a" = working ] && { echo "a band change is being tried right now: measure when it has ended"; return 3; }
+
+	W=$RUN/work; rm -rf $W; mkdir -p $W; MAIN=$$
+	trap 'stop_all; sleep 1; stop_all; rm -rf $W; exit 130' INT TERM HUP
+	say "reading the band choice and the signal"
+	B=$($BAND 2>/dev/null); J=$($RADIO 2>/dev/null); LOAD=
+	lte=$(list "$B" '@.now.lte[*]'); nr=$(list "$B" '@.now.nr[*]'); nsa=$(list "$B" '@.now.nsa[*]')
+	band=$(val "$J" '@.carriers[0].band'); width=$(val "$J" '@.carriers[0].width_mhz')
+	rsrp=$(val "$J" '@.carriers[0].rsrp'); rsrq=$(val "$J" '@.carriers[0].rsrq'); sinr=$(val "$J" '@.carriers[0].sinr')
+
+	down=-; up=-; used=0; busy=-
+	if [ "$DOWN" -gt 0 ]; then
+		measure rx $DOWN $MB download
+		if [ "$USED" -lt 500000 ] || [ "$DEAD" -ge "$STREAMS" ]; then why="no download was measured: $(said)"
+		else down=$RATE; used=$USED; busy=$BUSY; via=$VIA; fi
+	fi
+	if [ -z "$why" ] && [ "$UP" -gt 0 ]; then
+		say "getting the upload ready"
+		dd if=/dev/urandom of=$W/up.bin bs=1M count=$UPFILE_MB 2>/dev/null
+		measure tx $UP $MB upload
+		if [ "$USED" -lt 100000 ] || [ "$DEAD" -ge "$STREAMS" ]; then [ "$down" = - ] && why="no upload was measured: $(said)"
+		else up=$RATE; used=$((used + USED)); fi
+	fi
+	rm -rf $W; trap - INT TERM HUP
+	[ -n "$why" ] && { echo "$why"; return 4; }
+
+	# the further carriers: those listed while data flowed, else those listed before
+	joined=$(list "${LOAD:-$J}" '@.also[*].mhz')
+	[ -n "$LOAD" ] && [ -n "$(val "$LOAD" '@.carriers[0].band')" ] && { band=$(val "$LOAD" '@.carriers[0].band'); width=$(val "$LOAD" '@.carriers[0].width_mhz'); }
+	t=$(date +%s)
+	mkdir -p "${KEEP%/*}"
+	echo "$t lte=$(clean "$lte") nr=$(clean "$nr") nsa=$(clean "$nsa") band=$(clean "$band") width=$(clean "$width") rsrp=$(clean "$rsrp") rsrq=$(clean "$rsrq") sinr=$(clean "$sinr") joined=$(clean "$joined") down=$down up=$up mb=$((used / 1000000)) busy=$busy streams=$STREAMS via=$(clean "$via")" >> $KEEP
+	[ "$(wc -l < $KEEP)" -le $LINES ] || { tail -n $LINES $KEEP > $KEEP.new && mv $KEEP.new $KEEP; }
+	echo "download $(mbit $down) Mbit/s, upload $(mbit $up) Mbit/s, on ${band:-?}${joined:+ with further carriers at $joined MHz}; $((used / 1000000)) MB used${via:+, download from $via}${busy:+, busiest core $busy% busy}"
+}
+mbit() { case "$1" in -|'') echo -;; *) echo "$1" | awk '{ printf "%.1f", $1 / 1000 }';; esac; }
+
+# the history as JSON: every name=value of a line becomes a member; lists where the value is a list by its nature
+tests() {
+	[ -s $KEEP ] || { printf '[]'; return; }
+	awk 'BEGIN { L["lte"] = L["nr"] = L["nsa"] = L["joined"] = 1; S["band"] = S["via"] = 1; printf "[" }
+		$1 ~ /^[0-9]+$/ { printf "%s{\"at\":%s", n++ ? "," : "", $1
+			for (i = 2; i <= NF; i++) { k = $i; sub(/=.*/, "", k); v = $i; sub(/^[^=]*=/, "", v)
+				if (k !~ /^[a-z_]+$/ || v !~ /^[A-Za-z0-9.,-]*$/) continue
+				if (k in L) printf ",\"%s\":[%s]", k, (v == "-" ? "" : v)
+				else if (v == "-" || v == "") printf ",\"%s\":null", k
+				else if (k in S || v !~ /^-?[0-9]+(\.[0-9]+)?$/) printf ",\"%s\":\"%s\"", k, v
+				else printf ",\"%s\":%s", k, v }
+			printf "}" }
+		END { printf "]" }' $KEEP
+}
+
+case "${1:-text}" in
+run)	shift; mkdir -p $RUN; run "$@";;
+show)
+	s=none; w=
+	[ -s $RUN/state ] && read -r s w < $RUN/state
+	[ "$s" = working ] && ! [ -e /proc/$(cat $RUN/pid 2>/dev/null)/cmdline ] && { s=failed; w="it ended without a result"; }
+	w=$(echo "$w" | tr -d '"\\' | head -c 300)
+	printf '{"job":{"state":"%s","says":"%s","at":%s},"tests":' "$s" "$w" "$(date -r $RUN/state +%s 2>/dev/null || echo 0)"
+	tests
+	printf ',"down":%s,"up":%s,"mb":%s}\n' "$DOWN" "$UP" "$MB";;
+start)
+	mkdir -p $RUN
+	[ -s $RUN/state ] && read -r s w < $RUN/state && [ "$s" = working ] && [ -e /proc/$(cat $RUN/pid 2>/dev/null)/cmdline ] && { echo "already going"; exit 0; }
+	shift
+	for a in "$@"; do case "$a" in down=*|up=*|mb=*|streams=*) ;; *) echo "not understood: $a"; exit 1;; esac; done
+	echo "working starting" > $RUN/state
+	# Not by "&": it would keep the web server's pipes, which waits for them to close and calls the click failed.
+	start-stop-daemon -S -b -x /usr/sbin/fx-speed -- job "$@"
+	echo "started";;
+job)
+	shift; mkdir -p $RUN; echo $$ > $RUN/pid; STATEFILE=$RUN/state
+	if out=$(run "$@" 2>$RUN/err); then echo "done $(echo "$out" | tail -n 1)" > $RUN/state
+	else out=$(echo "$out" | tail -n 1); echo "failed ${out:-$(grep '^fx-speed:' $RUN/err | head -n 1)}" > $RUN/state; fi;;
+forget) rm -f $KEEP; echo "forgotten";;
+text)
+	[ -s $KEEP ] || { echo "nothing measured yet"; exit 0; }
+	awk 'function m(v) { return v ~ /^[0-9]+$/ ? sprintf("%.1f", v / 1000) : "-" }
+		{ delete f; for (i = 2; i <= NF; i++) { k = $i; sub(/=.*/, "", k); v = $i; sub(/^[^=]*=/, "", v); f[k] = v }
+		printf "%s  down %7s  up %6s Mbit/s  %-4s %5s MHz  RSRP %6s  SINR %5s  joined %-20s  5G %s\n", strftime("%m-%d %H:%M", $1),
+			m(f["down"]), m(f["up"]), f["band"], f["width"], f["rsrp"], f["sinr"], f["joined"], f["nr"] }' $KEEP;;
+*)	sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+esac

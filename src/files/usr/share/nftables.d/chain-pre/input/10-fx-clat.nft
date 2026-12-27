@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-clat: the translator's namespace must find the router on their private link (IPv6 neighbour discovery).
+iifname "clat0" meta l4proto ipv6-icmp counter accept comment "fx-clat: neighbour discovery on the private link"

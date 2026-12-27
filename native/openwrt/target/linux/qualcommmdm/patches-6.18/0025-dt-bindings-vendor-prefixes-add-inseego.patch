@@ -1,0 +1,21 @@
+Subject: [PATCH 25/26] dt-bindings: vendor-prefixes: Add Inseego
+
+Inseego Corp. makes mobile hotspots and fixed wireless routers.
+
+Link: https://www.inseego.com
+
+---
+ 1 file changed, 2 insertions(+), 0 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -789,6 +789,8 @@
+     description: InnoComm Mobile Technology Corp.
+   "^innolux,.*":
+     description: Innolux Corporation
++  "^inseego,.*":
++    description: Inseego Corp.
+   "^inside-secure,.*":
+     description: INSIDE Secure
+   "^insignal,.*":

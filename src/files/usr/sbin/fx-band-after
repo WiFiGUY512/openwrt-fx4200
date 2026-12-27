@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-band-after: this router's side of a band change. fx-band asks it three things and decides by the answers;
+# nothing here touches the modem's settings.
+#   fx-band-after before          is the cellular connection up? (exit 0: yes)
+#   fx-band-after check SECONDS   wait up to SECONDS for the connection to be up again and prove that it carries
+#                                 traffic (fx-cellcheck). Exit 0: it does. Otherwise the first line says why.
+#   fx-band-after back            the bands from before are back: see that the connection starts again. Comes back
+#                                 at once; a watcher goes on by itself for up to four minutes
+# Why "back": after a refused or failed try the connection's handler waits before its next one, up to ten minutes
+# after a refused SIM. With the old bands back there is nothing to wait for. A try may also be going on that began
+# under the bands of the trial; when it has failed, the next one must not wait either. So the watcher looks until
+# the connection is up, and starts it once when it finds it neither up nor on its way.
+# A try that is going on is never cut off.
+IF=${FXBAND_IF:-wwan}
+BACK=${FXBAND_BACK_SECS:-240}		# how long "back" watches: a try can wait 120 s for the network and 60 s for the call
+RUN=/var/run/fx-band
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+st() { ubus -t 5 call network.interface.$IF status 2>/dev/null | jsonfilter -e "\$.$1" 2>/dev/null; }
+kick() { [ "$(st up)" = true ] || [ "$(st pending)" = true ] || { logger -t fx-band "starting $IF again"; ifup $IF; }; }
+
+case "$1" in
+before)
+	[ "$(st up)" = true ];;
+check)
+	lim=${2:-150}; t0=$(cut -d. -f1 /proc/uptime); kicked=; why="the cellular connection did not come up again"
+	left() { echo $(( lim - $(cut -d. -f1 /proc/uptime) + t0 )); }
+	# The session may have ended with the change and netifd may not have seen it yet: give that some seconds.
+	sleep 5
+	while [ "$(left)" -gt 0 ]; do
+		if [ "$(st up)" = true ]; then
+			r=$(fx-cellcheck run $IF 2>&1 | tail -1)
+			case "$r" in *": yes"*) exit 0;; esac
+			why=${r#internet works over cellular: no, because }
+			sleep 5
+		else
+			# down and nothing on its way for a while: one start, no more
+			[ -z "$kicked" ] && [ "$(left)" -lt $((lim - 15)) ] && [ "$(st pending)" != true ] && { kick; kicked=1; }
+			sleep 2
+		fi
+	done
+	echo "$why"; exit 1;;
+back)
+	mkdir -p $RUN
+	# one watcher at a time: a newer take-back takes over from an older one
+	[ -s $RUN/back.pid ] && kill "$(cat $RUN/back.pid)" 2>/dev/null
+	(
+		t0=$(cut -d. -f1 /proc/uptime); kicked=
+		sleep 3
+		while [ $(( $(cut -d. -f1 /proc/uptime) - t0 )) -lt "$BACK" ]; do
+			[ "$(st up)" = true ] && break
+			[ -z "$kicked" ] && [ "$(st pending)" != true ] && { kick; kicked=1; }
+			sleep 5
+		done
+		rm -f $RUN/back.pid
+	) </dev/null >/dev/null 2>&1 &
+	echo $! > $RUN/back.pid
+	exit 0;;
+*)
+	sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

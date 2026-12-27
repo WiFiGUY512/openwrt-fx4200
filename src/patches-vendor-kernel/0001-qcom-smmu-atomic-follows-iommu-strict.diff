@@ -1,0 +1,11 @@
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -3101,7 +3101,7 @@
+ 	if (!strcmp(str, "bypass"))
+ 		return IOMMU_DOMAIN_UNMANAGED;
+ 	if (!strcmp(str, "atomic"))
+-		return IOMMU_DOMAIN_DMA;
++		return 0;	/* fx: follow iommu.strict (was: always strict DMA) */
+ 	if (!strcmp(str, "disabled"))
+ 		return IOMMU_DOMAIN_IDENTITY;
+ 

@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# /dev/block/bootdevice/by-name/<partition> links, as the stock firmware makes them.
+mkdir -p /dev/block/bootdevice/by-name
+for f in /sys/class/block/mtd*; do b=$(basename $f); n=$(cat $f/device/name 2>/dev/null); [ -n "$n" ] && ln -sf /dev/$b /dev/block/bootdevice/by-name/$n; done

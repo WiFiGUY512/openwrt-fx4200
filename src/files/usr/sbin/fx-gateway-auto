@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-gateway-auto: the gateway settings follow the seat, with no hands.
+#   fx-gateway-auto arm [test] | disarm | status | run
+# For a router that is carried to the place of the one it replaces: nobody is there to type "fx-gateway apply",
+# and the person swapping the two has no way in if it goes wrong. While armed (/etc/fx/gateway-armed), "run"
+# (started at boot by /etc/init.d/fx-gateway-auto) does two things, both with the commands fx-gateway already has:
+#   settings not applied: it looks every few seconds whether the uplink jack is the seat. That is: link up, no
+#       DHCP server answering there (a bench or home network has one, a link to a core has none), nobody holding
+#       ADDR, and PEER answering when asked from ADDR. Four such answers running (20 s): "fx-gateway apply"; and
+#       "confirm" once PEER answers from the new address and the routes back are there, else "revert".
+#   settings applied when it starts: PEER gets 3 minutes to answer. If it never does this is not the seat (the
+#       router is back on a bench): "fx-gateway revert".
+# So it never takes ADDR while the old gateway still has it, and a router put back where it was comes back as it was.
+# "arm test" leaves out the DHCP rule, for a rehearsal on a network that has a DHCP server.
+# What it did and why is in /etc/fx/gateway-auto.log and the system log.
+A=/etc/fx/gateway-armed; C=/etc/fx/gateway.conf; B=/etc/fx/gateway-before; L=/etc/fx/gateway-auto.log
+EVERY=5; NEED=4; GIVE=180
+say() { echo "$(date '+%F %T') $1" >> $L; logger -t fx-gateway-auto "$1"; }
+# an interface of the settings on the uplink that has an address by DHCP
+leased() {
+	for i in $(uci show network | sed -n "s/^network\.\([^.]*\)\.device='$UPLINK'$/\1/p"); do
+		[ "$(uci -q get network.$i.proto)" = dhcp ] && [ "$(ifstatus $i 2>/dev/null | jsonfilter -e '@.up')" = true ] && return 0
+	done
+	return 1
+}
+has_addr() { ip -4 addr show dev $UPLINK | grep -q " $ADDR/"; }
+# PEER asked from ADDR. Settings not applied: ADDR is put on the jack only for the question and taken off again.
+# Settings applied: ADDR is netifd's, never touched here; it must be on the jack, and PEER must answer from it.
+peer_answers() {
+	local p r=1
+	if [ -d $B ]; then
+		has_addr && ping -c1 -W2 -I $ADDR $PEER >/dev/null 2>&1
+		return
+	fi
+	p=$(ipcalc.sh $ADDR $MASK | sed -n 's/^PREFIX=//p')
+	ip addr add $ADDR/$p dev $UPLINK 2>/dev/null || return 1
+	ping -c1 -W2 -I $ADDR $PEER >/dev/null 2>&1 && r=0
+	ip addr del $ADDR/$p dev $UPLINK 2>/dev/null
+	return $r
+}
+seat() {
+	# the boot bring-up (modem, Wi-Fi) must be over: applying restarts the network under it otherwise
+	[ -e /tmp/fx-starting ] && { why="the radios are still starting"; return 1; }
+	[ "$(cat /sys/class/net/$UPLINK/carrier 2>/dev/null)" = 1 ] || { why="no link on $UPLINK"; return 1; }
+	[ "$MODE" = test ] || { leased && { why="a DHCP server answers on $UPLINK: that is not a link to a core"; return 1; }; }
+	/usr/sbin/fx-gateway inuse </dev/null | grep -q "in use" && { why="$ADDR is held by another device on $UPLINK"; return 1; }
+	peer_answers || { why="$PEER does not answer on $UPLINK"; return 1; }
+	return 0
+}
+case "$1" in
+arm)
+	[ -f $C ] || { echo "no $C"; exit 1; }
+	echo "$2" > $A; /etc/init.d/fx-gateway-auto enable; /etc/init.d/fx-gateway-auto restart
+	echo "armed$([ "$2" = test ] && echo ' (rehearsal: the DHCP rule is left out)')";;
+disarm) rm -f $A; /etc/init.d/fx-gateway-auto stop; /etc/init.d/fx-gateway-auto disable; echo "not armed";;
+status)
+	[ -e $A ] && echo "armed$([ "$(cat $A)" = test ] && echo ' (rehearsal)')" || echo "not armed"
+	[ -d $B ] && echo "gateway settings applied" || echo "gateway settings not applied"
+	tail -5 $L 2>/dev/null;;
+run)
+	[ -e $A ] && [ -f $C ] || exit 0
+	MODE=$(cat $A); . $C
+	i=0; while [ ! -e /tmp/fx-up.log ] && [ $i -lt 60 ]; do sleep 2; i=$((i+1)); done      # the boot bring-up has begun
+	if [ -d $B ]; then
+		i=0; ok=0
+		while [ $i -lt $GIVE ]; do peer_answers && { ok=1; break; }; sleep $EVERY; i=$((i+EVERY+2)); done
+		if [ $ok = 1 ]; then say "started with the gateway settings applied, $PEER answers: this is the seat"
+		else
+			i=0; while [ -e /tmp/fx-starting ] && [ $i -lt 60 ]; do sleep 5; i=$((i+1)); done
+			say "started with the gateway settings applied, but $PEER has not answered for $GIVE s: not the seat, going back"
+			/usr/sbin/fx-gateway revert </dev/null >> $L 2>&1
+			sleep 30      # the uplink's own settings (DHCP, say) get their time before the next look
+		fi
+	fi
+	n=0; last=
+	while [ -e $A ]; do
+		if [ ! -d $B ]; then
+			. $C
+			if seat; then n=$((n+1)); else n=0; [ "$why" = "$last" ] || { say "not applying: $why"; last=$why; }; fi
+			if [ $n -ge $NEED ]; then
+				say "this is the seat ($PEER answers on $UPLINK, $ADDR is free): applying the gateway settings"
+				if /usr/sbin/fx-gateway apply </dev/null >> $L 2>&1; then
+					# Kept only once the core answers from the new address and every route back is there. Until then
+					# "apply" has its own way back running (HOLD seconds). No internet is no reason to go back.
+					i=0; ok=0; want=$(echo $INSIDE | wc -w)
+					while [ $i -lt 12 ]; do
+						peer_answers && [ "$(ip route | grep -c "via $PEER")" -ge "$want" ] && { ok=1; break; }
+						sleep $EVERY; i=$((i+1))
+					done
+					if [ $ok = 1 ] && has_addr; then /usr/sbin/fx-gateway confirm </dev/null >> $L 2>&1; say "applied and kept: $PEER answers from $ADDR, $want routes back"
+					else say "applied, but $PEER does not answer from $ADDR or routes are missing: going back"; /usr/sbin/fx-gateway revert </dev/null >> $L 2>&1; sleep 60; fi
+				else say "apply FAILED (see above)"; sleep 60; fi
+				n=0; last=
+			fi
+		fi
+		sleep $EVERY
+	done;;
+*) echo "usage: fx-gateway-auto arm [test] | disarm | status | run"; exit 1;;
+esac

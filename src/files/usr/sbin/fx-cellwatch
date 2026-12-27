@@ -1,0 +1,84 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-cellwatch: tries the cellular connection again after a failure, at a pace that fits the reason, on a router that
+# runs by itself. The handler (proto qrtr, fx-cell) tries once and says why; this decides when the next try is worth it.
+#   fx-cellwatch run      the loop (started by fx-up)
+#   fx-cellwatch status   one line: what it is waiting for, or why it has stopped trying
+#   fx-cellwatch history  what happened, with times, kept on flash across restarts
+# Switch it off where something else does the retrying (Aeolus): touch /etc/fx/cellwatch-off
+# Its line is kept in /var/run/fx-cell/watch and logged (logread | grep fx-cellwatch) each time it changes.
+IF=${FXCELL_IF:-wwan}; W=/var/run/fx-cell/watch
+# reason | first wait (s) | longest wait (s); the wait doubles after each failed try. 0 = never by itself: a person must act.
+RULES="PIN_NOT_SPECIFIED|0|0
+PIN_FAILED|0|0
+PIN_TRIES_BELOW_LIMIT|0|0
+PUK_NEEDED|0|0
+SIM_LOCKED_TO_CARRIER|0|0
+SIM_ILLEGAL_STATE|600|3600
+SIM_NOT_INITIALIZED|120|600
+NETWORK_REGISTRATION_FAILED|120|900
+CALL_FAILED|60|900
+NO_DATA_PATH|60|600
+NO_DEVICE|60|600
+*|120|900"
+
+# say LINE [KEY]: keep the line; log it when it changes (a countdown passes its KEY, so it is logged once, not each minute).
+# Each logged line also goes to flash with the time and the modem's own view, so a failed swap can be read afterwards
+# with nobody connected: /etc/fx/cell-history (kept under 64 kB: the older half goes to cell-history.old).
+H=/etc/fx/cell-history
+keep() {
+	[ -f $H ] && [ $(wc -c < $H) -gt 65536 ] && mv $H $H.old
+	echo "$(date '+%Y-%m-%d %H:%M:%S') up $(cut -d. -f1 /proc/uptime) s | $1" >> $H
+	/usr/sbin/fx-cell status 2>/dev/null </dev/null | sed 's/^/    /' >> $H
+}
+LOGGED=
+say() { mkdir -p ${W%/*}; echo "$1" > $W; [ "${2:-$1}" = "$LOGGED" ] && return; LOGGED=${2:-$1}; logger -t fx-cellwatch "$1"; keep "$1"; }
+rule() { echo "$RULES" | while IFS='|' read c a b; do case "$1" in $c) echo "$a $b"; break;; esac; done; }
+
+run() {
+	local st up pend auto code says last= wait=0 max since=0 r now chk= chk2=
+	. /usr/share/libubox/jshn.sh
+	while :; do
+		sleep 15
+		[ -e /etc/fx/cellwatch-off ] && { say "off: /etc/fx/cellwatch-off is there, something else looks after the connection"; continue; }
+		st=$(ubus call network.interface.$IF status 2>/dev/null) || { say "waiting: the router has no interface \"$IF\" (network settings)"; continue; }
+		json_load "$st"; json_get_vars up pending autostart
+		code=; says=
+		json_select errors >/dev/null 2>&1 && json_select 1 >/dev/null 2>&1 && { json_get_var code code; json_select data >/dev/null 2>&1 && json_get_var says 1; }
+		if [ "$up" = 1 ]; then
+			say "connected"; last=
+			# Proof of traffic, by itself: at once, again after 5 min, then only when it connects anew.
+			now=$(cut -d. -f1 /proc/uptime)
+			[ -z "$chk" ] && { /usr/sbin/fx-cellcheck run $IF >/dev/null 2>&1; chk=$now; chk2=; }
+			[ -z "$chk2" ] && [ $((now - chk)) -ge 300 ] && { /usr/sbin/fx-cellcheck run $IF >/dev/null 2>&1; chk2=1; }
+			continue
+		fi
+		chk=; rm -f /var/run/fx-cell/verdict
+		[ "$pending" = 1 ] && { say "connecting now"; continue; }
+		[ "$autostart" = 1 ] && [ -z "$code" ] && { say "waiting: the router is starting the connection itself"; continue; }
+		[ -z "$code" ] && code=UNKNOWN
+		now=$(cut -d. -f1 /proc/uptime)
+		if [ "$code" != "$last" ]; then
+			r=$(rule "$code"); wait=${r% *}; max=${r#* }; last=$code; since=$now
+		fi
+		if [ "$wait" = 0 ]; then
+			say "not trying again by itself ($code: ${says:-no reason given}); put it right, then run: ifup $IF"
+			continue
+		fi
+		if [ $((now - since)) -ge "$wait" ]; then
+			say "trying again now (last: $code)"
+			ifup $IF; since=$(cut -d. -f1 /proc/uptime)
+			wait=$((wait * 2)); [ $wait -gt "$max" ] && wait=$max
+			sleep 20; continue
+		fi
+		say "next try in about $(( (wait - (now - since) + 59) / 60 )) min ($code: ${says:-no reason given})" "wait $code $wait"
+	done
+}
+
+case "$1" in
+run) run;;
+history) cat $H.old $H 2>/dev/null; [ -s $H ] || echo "nothing recorded yet";;
+status) cat $W 2>/dev/null || echo "not running (started by fx-up)";;
+*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

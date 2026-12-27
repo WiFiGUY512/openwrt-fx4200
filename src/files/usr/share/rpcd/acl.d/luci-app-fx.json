@@ -1,0 +1,19 @@
+{
+	"luci-app-fx": {
+		"description": "See and steer the cellular connection",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-control look": [ "exec" ],
+				"/usr/sbin/fx-control radio": [ "exec" ],
+				"/usr/sbin/fx-control history": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-control retry": [ "exec" ],
+				"/usr/sbin/fx-control check": [ "exec" ],
+				"/usr/sbin/fx-control modem": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,23 @@
+Subject: [PATCH 4/26] PCI: qcom: Add support for SDX75
+
+Add the compatible of the SDX75 PCIe controllers. They are version
+1.9.0 controllers and need the BDF to stream ID translation table, like
+the SDX55.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+Whether cfg_1_9_0 is the right variant has to be confirmed on hardware.
+
+ 1 file changed, 1 insertion(+), 0 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -2078,6 +2078,7 @@
+ 	{ .compatible = "qcom,pcie-sc8280xp", .data = &cfg_sc8280xp },
+ 	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
+ 	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
++	{ .compatible = "qcom,pcie-sdx75", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8150", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8250", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8350", .data = &cfg_1_9_0 },

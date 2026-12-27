@@ -1,0 +1,100 @@
+Subject: [PATCH 12/26] dt-bindings: net: qcom,ethqos: Add SDX75
+
+The two Ethernet MACs of the SDX75 are XGMAC cores in the EMAC wrapper,
+used with a Synopsys XPCS and the SGMII PHY. Besides the four clocks of
+the other platforms the driver has to enable the SGMII, PCS and XGXS
+clocks of the wrapper, so the SDX75 takes ten clocks. The XPCS
+(pcs-handle) and the PHY are required.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+The "rgmii" register block stays in reg although Linux cannot access it on this platform: the
+driver passes its address to the firmware (see the SCM patch). Reviewers may prefer another way to
+describe that.
+
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/net/qcom,ethqos.yaml b/Documentation/devicetree/bindings/net/qcom,ethqos.yaml
+--- a/Documentation/devicetree/bindings/net/qcom,ethqos.yaml
++++ b/Documentation/devicetree/bindings/net/qcom,ethqos.yaml
+@@ -16,6 +16,27 @@
+ 
+ allOf:
+   - $ref: snps,dwmac.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sdx75-ethqos
++    then:
++      properties:
++        clocks:
++          minItems: 10
++        clock-names:
++          minItems: 10
++      required:
++        - pcs-handle
++        - phys
++        - power-domains
++    else:
++      properties:
++        clocks:
++          maxItems: 4
++        clock-names:
++          maxItems: 4
+ 
+ properties:
+   compatible:
+@@ -32,6 +53,7 @@
+           - qcom,qcs404-ethqos
+           - qcom,sa8775p-ethqos
+           - qcom,sc8280xp-ethqos
++          - qcom,sdx75-ethqos
+           - qcom,sm8150-ethqos
+ 
+   reg:
+@@ -57,9 +79,11 @@
+       - const: sfty
+ 
+   clocks:
+-    maxItems: 4
++    minItems: 4
++    maxItems: 10
+ 
+   clock-names:
++    minItems: 4
+     items:
+       - const: stmmaceth
+       - const: pclk
+@@ -67,6 +91,12 @@
+       - enum:
+           - rgmii
+           - phyaux
++      - const: sgmii_rx
++      - const: sgmii_tx
++      - const: pcs_rx
++      - const: pcs_tx
++      - const: xgxs_rx
++      - const: xgxs_tx
+ 
+   iommus:
+     maxItems: 1
+diff --git a/Documentation/devicetree/bindings/net/snps,dwmac.yaml b/Documentation/devicetree/bindings/net/snps,dwmac.yaml
+--- a/Documentation/devicetree/bindings/net/snps,dwmac.yaml
++++ b/Documentation/devicetree/bindings/net/snps,dwmac.yaml
+@@ -73,6 +73,7 @@
+         - qcom,qcs404-ethqos
+         - qcom,sa8775p-ethqos
+         - qcom,sc8280xp-ethqos
++        - qcom,sdx75-ethqos
+         - qcom,sm8150-ethqos
+         - renesas,r9a06g032-gmac
+         - renesas,r9a09g077-gbeth
+@@ -641,6 +642,7 @@
+                 - qcom,qcs404-ethqos
+                 - qcom,sa8775p-ethqos
+                 - qcom,sc8280xp-ethqos
++                - qcom,sdx75-ethqos
+                 - qcom,sm8150-ethqos
+                 - snps,dwmac-4.00
+                 - snps,dwmac-4.10a

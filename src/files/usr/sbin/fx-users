@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Add the stock system's service users and groups that Qualcomm's daemons look up by name (no passwords, no shells).
+for f in passwd group; do
+	[ -e /etc/fx/stock-$f ] || continue
+	while IFS=: read n rest; do
+		grep -q "^$n:" /etc/$f || echo "$n:$rest" >> /etc/$f
+	done < /etc/fx/stock-$f
+done

@@ -1,0 +1,15 @@
+{
+	"luci-app-fx-usage": {
+		"description": "See how much data went over cellular, and set the plan's month and allowance",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-usage show": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-usage set *": [ "exec" ]
+			}
+		}
+	}
+}

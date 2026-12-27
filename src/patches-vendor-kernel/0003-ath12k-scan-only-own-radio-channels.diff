@@ -1,0 +1,46 @@
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4544,6 +4544,20 @@
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac link ID %d selected for scan",
+ 		   arvif->link_id);
+ 
++	/* fx: an access point's interface runs on one radio. A scan of the other radio's band would need a
++	 * second "scan" vdev of AP type there; this firmware (WBE.1.6) never answers its peer create (-110)
++	 * and then restarts the whole chip. Report that band as scanned, with nothing found: the AP interface
++	 * on that radio can scan it.
++	 */
++	if (vif->type == NL80211_IFTYPE_AP && !(arvif->is_created && arvif->ar == ar)) {
++		struct cfg80211_scan_info info = { .aborted = false };
++
++		if (!arvif->is_created)
++			ath12k_mac_unassign_link_vif(arvif);
++		ieee80211_scan_completed(hw, &info);
++		return 0;
++	}
++
+ 	/* If the vif is already assigned to a specific vdev of an ar,
+ 	 * check whether its already started, vdev which is started
+ 	 * are not allowed to switch to a new radio.
+@@ -4638,8 +4652,20 @@
+ 			goto exit;
+ 		}
+ 
+-		for (i = 0; i < arg->num_chan; i++)
+-			arg->chan_list[i] = req->channels[i]->center_freq;
++		/* fx: only this radio's own channels (see wsl/scanfix.sh) */
++		arg->num_chan = 0;
++		for (i = 0; i < req->n_channels; i++) {
++			u32 f = req->channels[i]->center_freq;
++
++			if (f < KHZ_TO_MHZ(ar->freq_range.start_freq) ||
++			    f > KHZ_TO_MHZ(ar->freq_range.end_freq))
++				continue;
++			arg->chan_list[arg->num_chan++] = f;
++		}
++		if (!arg->num_chan) {
++			ret = -EINVAL;
++			goto exit;
++		}
+ 	}
+ 
+ 	ret = ath12k_start_scan(ar, arg);

@@ -1,0 +1,16 @@
+--- a/arch/arm64/boot/dts/qcom/sdx75.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdx75.dtsi
+@@ -1872,6 +1872,13 @@
+ 			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		watchdog@17410000 {
++			compatible = "qcom,apss-wdt-sdx75", "qcom,kpss-wdt";
++			reg = <0x0 0x17410000 0x0 0x1000>;
++			clocks = <&sleep_clk>;
++			interrupts = <GIC_SPI 0 IRQ_TYPE_EDGE_RISING>;
++		};
++
+ 		timer@17420000 {
+ 			compatible = "arm,armv7-timer-mem";
+ 			reg = <0x0 0x17420000 0x0 0x1000>;

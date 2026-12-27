@@ -1,0 +1,193 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-gateway show | preview | apply | confirm | revert | status
+# Makes this router a network's internet gateway: one wired link to the core, cellular as the way out, the
+# inside networks routed back over the link; optionally layer-2 tunnels to the core with Wi-Fi networks on them.
+# The site's values are in /etc/fx/gateway.conf (see gateway.conf.example); this script holds none.
+#   show     what "apply" would set; changes nothing
+#   preview  the very settings "apply" would write, made in a copy (/tmp/fx-gateway-preview) and printed: the
+#            uplink, the routes back, the firewall zones, the tunnels' route, the Wi-Fi networks (keys hidden)
+#   apply    set it (refused while another device on the uplink has ADDR). Goes back by itself after HOLD seconds unless "confirm" is run: a mistake cannot lock you out.
+#   confirm  keep what "apply" set
+#   revert   back to the settings from before "apply"
+# The LAN jacks and the router's own Wi-Fi network keep their small network as a way in whatever the uplink does.
+C=/etc/fx/gateway.conf; B=/etc/fx/gateway-before
+[ -f $C ] || { echo "no $C: copy gateway.conf.example to it and fill it in"; exit 1; }
+HOLD=300; NOLEAK="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"; . $C
+for v in UPLINK ADDR MASK PEER; do eval "[ -n \"\$$v\" ]" || { echo "$C: $v is not set"; exit 1; }; done
+wifi_lines() { echo "$WIFI" | grep '|'; }
+# Cellular: the interfaces of that kind in the settings, and the devices their traffic leaves by (the modem's
+# data devices, and clat0 when IPv4 is carried over an IPv6-only connection). Tables, so another kind is one word.
+CELLPROTOS="qrtr"; CELLDEVS="rmnet_data* clat0"
+cell_ifs() {
+	for i in $(uci show network | sed -n "s/^network\.\([^.]*\)=interface$/\1/p"); do
+		case " $CELLPROTOS " in *" $(uci -q get network.$i.proto) "*) echo $i;; esac
+	done
+	uci -q get network.clat >/dev/null && echo clat
+}
+plan() {
+	echo "uplink $UPLINK: $ADDR/$MASK, core at $PEER, no DHCP served on it"
+	for r in $INSIDE; do echo "route $r via $PEER"; done
+	echo "firewall: zone 'core' ($UPLINK) trusted, forwarded to the cellular zone with address translation; wired WAN removed from the internet zone"
+	[ -n "$OSPF" ] && echo "OSPF: neighbour of the core on $UPLINK, area $OSPF; learns the core's routes, announces a default route only while this router has a way out (fx-ospf status)"
+	[ -n "$NOLEAK" ] && echo "never out by cellular (answered 'prohibited'): $NOLEAK"
+	[ -n "$MSS" ] && echo "TCP segment size capped at $MSS on the cellular link"
+	for t in $TUNNELS; do echo "tunnel VXLAN ${t%%:*} to $VTEP on bridge br-${t#*:}"; done
+	[ -n "$TUNNELS" ] && [ -n "$TUNFRAME" ] && echo "tunnel packets up to $TUNFRAME bytes leave $UPLINK whole (a route setting; the port keeps its own frame size)"
+	wifi_lines | while IFS='|' read n r s; do echo "Wi-Fi \"$s\" on $r$([ -n "$(radio_sec "$r")" ] || echo ' (NO SUCH RADIO: would be skipped)'), on br-$n$([ -s /etc/fx/wifi-keys/$n ] || echo '  (NO KEY in /etc/fx/wifi-keys/'$n': would be skipped)')"; done
+	echo "names: ${NAMES:-none}; inside-address answers allowed for: ${REBIND:-none}; time zone $ZONENAME; time served to the inside"
+}
+in_use() {      # does some other device on the uplink answer for this address? (asks for it by ARP, changes nothing)
+	ip link set $UPLINK up 2>/dev/null; ip route add $1/32 dev $UPLINK 2>/dev/null || return 1
+	ping -c1 -W2 $1 >/dev/null 2>&1; n=$(ip neigh show $1 dev $UPLINK | grep -c lladdr)
+	ip route del $1/32 dev $UPLINK 2>/dev/null; ip neigh del $1 dev $UPLINK 2>/dev/null
+	[ "$n" -gt 0 ]
+}
+mss_file() {
+	[ -n "$MSS" ] || return 0
+	mkdir -p /etc/nftables.d
+	cat > /etc/nftables.d/20-fx-mss.nft <<EON
+chain fx_mss {
+	type filter hook forward priority mangle + 5; policy accept;
+$(for i in $CELLDEVS; do echo "	oifname \"$i\" tcp flags syn tcp option maxseg size > $MSS tcp option maxseg size set $MSS"; echo "	iifname \"$i\" tcp flags syn tcp option maxseg size > $MSS tcp option maxseg size set $MSS"; done)
+}
+EON
+}
+# Inside addresses never go out by cellular. Without this, traffic for an inside network whose route is missing
+# (a tunnel down, an OSPF route withdrawn, a mistyped INSIDE) follows the default route to the carrier: it leaks
+# there and the sender waits for a timeout. With it the sender gets "prohibited" at once, and the counter shows it.
+noleak_file() {
+	rm -f /etc/nftables.d/21-fx-noleak.nft; [ -n "$NOLEAK" ] || return 0
+	mkdir -p /etc/nftables.d
+	cat > /etc/nftables.d/21-fx-noleak.nft <<EON
+chain fx_noleak {
+	type filter hook forward priority filter - 5; policy accept;
+$(for i in $CELLDEVS; do echo "	oifname \"$i\" ip daddr { $(echo $NOLEAK | sed 's/ /, /g') } counter reject with icmp type admin-prohibited"; done)
+}
+EON
+}
+# The radios are the wifi-device sections of /etc/config/wireless, whatever they are called (radio0/radio1 as on
+# any OpenWrt; wifi0/wifi1 on an older install of this port). A WIFI line may name one by its section name, by an
+# old name, or by its band (2g, 5g, 6g).
+radios() { uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"; }
+radio_idx() { i=0; for x in $(radios); do [ "$x" = "$1" ] && { echo $i; return; }; i=$((i+1)); done; }
+radio_sec() {
+	for x in $(radios); do [ "$x" = "$1" ] && { echo $x; return; }; done
+	case "$1" in wifi0|radio0) b=2g;; wifi1|radio1) b=5g;; *) b=$1;; esac
+	for x in $(radios); do [ "$(uci -q get wireless.$x.band)" = "$b" ] && { echo $x; return; }; done
+}
+set_wifi() {
+	# Give the router's own networks their interface names, then add one network per WIFI line (ath01, ath02 .. per radio).
+	for r in $(radios); do
+		s=$(uci show wireless | sed -n "s/^wireless\.\([^.]*\)\.device='$r'$/\1/p" | head -1)
+		[ -n "$s" ] && uci set wireless.$s.ifname=ath$(radio_idx $r)
+	done
+	i=0
+	wifi_lines | while IFS='|' read n r s; do
+		i=$((i+1)); [ -s /etc/fx/wifi-keys/$n ] || continue
+		r=$(radio_sec "$r"); [ -n "$r" ] || continue
+		k=$(uci show wireless | grep -c "\.device='$r'")           # how many networks this radio has already
+		x=fxw$i; uci set wireless.$x=wifi-iface; uci set wireless.$x.device=$r; uci set wireless.$x.mode=ap
+		uci set wireless.$x.ssid="$s"; uci set wireless.$x.network=$n; uci set wireless.$x.encryption=psk2+ccmp
+		uci set wireless.$x.key="$(head -1 /etc/fx/wifi-keys/$n)"; uci set wireless.$x.ifname=ath$(radio_idx $r)$k; uci set wireless.$x.disabled=0
+		# frames for a group or for everyone go to each client on its own: without it small devices on 2.4 GHz
+		# were seen to miss DHCP offers (fx-wifi-open: hostapd's setting and the bridge port's switch)
+		uci set wireless.$x.multicast_to_unicast=1
+	done
+	uci commit wireless
+}
+set_all() {
+	uci -q delete network.wan; uci -q delete network.wan6
+	uci set network.core=interface; uci set network.core.device=$UPLINK; uci set network.core.proto=static
+	uci set network.core.ipaddr=$ADDR; uci set network.core.netmask=$MASK
+	n=0; for r in $INSIDE; do n=$((n+1)); uci set network.fxr$n=route; uci set network.fxr$n.interface=core; uci set network.fxr$n.target=$r; uci set network.fxr$n.gateway=$PEER; done
+	# A full-size frame inside a tunnel is 50 bytes longer than the uplink's frame size. Sent in two pieces it is
+	# lost where the far end does not join pieces (a switch does not). The port's own size cannot be raised on this
+	# hardware (see gateway.conf.example), but it sends and takes longer frames as it is: a route to the tunnels'
+	# far end that allows TUNFRAME bytes is all it needs. netifd keeps the route across link losses.
+	if [ -n "$TUNNELS" ] && [ -n "$VTEP" ] && [ -n "$TUNFRAME" ]; then
+		uci set network.fxrv=route; uci set network.fxrv.interface=core; uci set network.fxrv.target=$VTEP/32; uci set network.fxrv.mtu=$TUNFRAME
+		case " $(ipcalc.sh $ADDR $MASK | sed -n 's/^NETWORK=//p') " in " $(ipcalc.sh $VTEP $MASK | sed -n 's/^NETWORK=//p') ") ;; *) uci set network.fxrv.gateway=$PEER;; esac
+	fi
+	# the internet zone = the cellular interfaces only (every interface of the cellular kind, proto qrtr, and the
+	# IPv4-over-IPv6 translation that goes with an IPv6-only carrier); every wired one leaves it
+	z=$(uci show firewall | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='wan'$/\1/p"); uci -q delete firewall.$z.network
+	for i in $(cell_ifs); do uci add_list firewall.$z.network=$i; done
+	uci set firewall.fxcore=zone; uci set firewall.fxcore.name=core; uci set firewall.fxcore.network=core
+	uci set firewall.fxcore.input=ACCEPT; uci set firewall.fxcore.output=ACCEPT; uci set firewall.fxcore.forward=ACCEPT
+	uci set firewall.fxcorewan=forwarding; uci set firewall.fxcorewan.src=core; uci set firewall.fxcorewan.dest=wan
+	uci set firewall.fxcorelan=forwarding; uci set firewall.fxcorelan.src=core; uci set firewall.fxcorelan.dest=lan
+	uci set firewall.fxlancore=forwarding; uci set firewall.fxlancore.src=lan; uci set firewall.fxlancore.dest=core
+	uci set dhcp.core=dhcp; uci set dhcp.core.interface=core; uci set dhcp.core.ignore=1
+	uci -q delete dhcp.@dnsmasq[0].address; for a in $NAMES; do uci add_list dhcp.@dnsmasq[0].address=$a; done
+	uci set dhcp.@dnsmasq[0].localservice=0
+	# names whose answers are inside addresses on purpose (your own domain, answered by the inside DNS): without
+	# this the router's DNS drops those answers as a "rebind attack" and the name does not resolve for its clients
+	for d in $REBIND; do uci -q del_list dhcp.@dnsmasq[0].rebind_domain=$d; uci add_list dhcp.@dnsmasq[0].rebind_domain=$d; done
+	[ -n "$ZONE" ] && { uci set system.@system[0].timezone="$ZONE"; uci set system.@system[0].zonename="$ZONENAME"; }
+	uci set system.ntp.enable_server=1
+	uci set firewall.@defaults[0].drop_invalid=1                   # packets that belong to no known connection: dropped, not routed
+	uci commit; [ -n "$PRE" ] || { mss_file; noleak_file; }
+	[ -n "$(wifi_lines)" ] && set_wifi
+	[ -n "$PRE" ] || touch /etc/fx/gateway-on                      # fx-up brings the tunnels up at every start
+}
+reload_all() {
+	# the tunnels' bridges first: the network reload restarts the radios whose networks changed, and those must find them
+	[ -e /etc/fx/gateway-on ] && /usr/sbin/fx-tunnels up
+	/etc/init.d/system reload; /etc/init.d/network reload; sleep 4; /etc/init.d/firewall restart; /etc/init.d/dnsmasq restart; /etc/init.d/sysntpd restart
+	if [ -e /etc/fx/gateway-on ]; then /usr/sbin/fx-tunnels up; else /usr/sbin/fx-tunnels down; fi
+	# OSPF to the core: on only while the gateway settings are applied and gateway.conf asks for it
+	if [ -e /etc/fx/gateway-on ] && [ -n "$OSPF" ]; then /etc/init.d/fx-ospf enable; /etc/init.d/fx-ospf restart
+	else /etc/init.d/fx-ospf stop; /etc/init.d/fx-ospf disable; fi
+	if [ "$1" = wifi ]; then
+		# open driver: Wi-Fi is netifd's (the network reload above already told it); Qualcomm's stack: its own script
+		if grep -qw fxwifi=open /proc/cmdline; then /sbin/wifi up; else /sbin/wifi.qca down; /usr/sbin/fx-wifi-up; fi
+	fi
+} >/tmp/fx-gateway.log 2>&1
+case "$1" in
+show) plan;;
+preview)
+	PRE=/tmp/fx-gateway-preview; rm -rf $PRE; mkdir -p $PRE
+	cp /etc/config/network /etc/config/firewall /etc/config/dhcp /etc/config/system /etc/config/wireless $PRE/ || exit 1
+	uci() { /sbin/uci -c $PRE "$@"; }
+	set_all
+	echo "== the uplink, the routes back, what is left of the wired way out"
+	uci show network | grep -E "^network\.(core|fxr[0-9v]*|wan|wan6)[.=]"
+	echo "== cellular"; uci show network | grep -E "^network\.(wwan|clat)[.=]"
+	echo "== firewall zones and what may pass between them"
+	uci show firewall | grep -E "=zone|=forwarding|\.name=|\.network=|\.src=|\.dest=|masq|mtu_fix|\.(input|output|forward)=|drop_invalid" | grep -v "@rule"
+	echo "== names and time"; uci show dhcp | grep -E "core|address=|rebind_domain|localservice"; uci show system | grep -E "zonename|enable_server"
+	echo "== Wi-Fi networks"; uci show wireless | grep -E "\.(device|ssid|network|ifname|encryption|disabled|multicast_to_unicast)=" | grep -v "=wifi-device"
+	echo "== not shown here: the segment-size cap ($MSS) and the inside-address stop, see 'show'";;
+apply)
+	[ -d $B ] && { echo "already applied (run 'fx-gateway revert' first)"; exit 1; }
+	# Refuse to take an address another device on the uplink already answers for ("apply force" skips this).
+	if [ "$2" != force ] && in_use $ADDR; then
+		echo "$ADDR is already in use on $UPLINK: unplug the device that has it first (or 'fx-gateway apply force')"; exit 1
+	fi
+	mkdir -p $B && cp /etc/config/network /etc/config/firewall /etc/config/dhcp /etc/config/system /etc/config/wireless $B/ || exit 1
+	set_all; reload_all $([ -n "$(wifi_lines)" ] && echo wifi)
+	tok="$$ $(date +%s)"; echo "$tok" > /tmp/fx-gateway-pending      # this apply's own mark: an older apply's timer must not undo it
+	# Where the uplink had an address of the same network before (by DHCP, say), taking that one away takes the
+	# new one with it: the kernel drops a network's further addresses with its first. Put it back.
+	ip -4 addr show dev $UPLINK | grep -q " $ADDR/" || { sleep 2; ifup core; sleep 3; }
+	( sleep $HOLD; [ "$(cat /tmp/fx-gateway-pending 2>/dev/null)" = "$tok" ] && /usr/sbin/fx-gateway revert ) >/dev/null 2>&1 </dev/null &
+	plan; echo "APPLIED. Run 'fx-gateway confirm' within $HOLD s or it goes back by itself.";;
+confirm) [ -d $B ] || { echo "nothing applied"; exit 1; }; rm -f /tmp/fx-gateway-pending; echo "kept";;
+revert)
+	[ -d $B ] || { echo "nothing to revert"; exit 1; }
+	w=; cmp -s $B/wireless /etc/config/wireless || w=wifi
+	rm -f /tmp/fx-gateway-pending /etc/nftables.d/20-fx-mss.nft /etc/nftables.d/21-fx-noleak.nft /etc/fx/gateway-on
+	cp $B/network $B/firewall $B/dhcp $B/system $B/wireless /etc/config/ && rm -rf $B
+	reload_all $w; echo "back to the settings from before";;
+inuse) in_use ${2:-$ADDR} && echo "${2:-$ADDR}: in use on $UPLINK" || echo "${2:-$ADDR}: free on $UPLINK";;
+status|"")
+	if [ -d $B ]; then echo "gateway settings applied$([ -e /tmp/fx-gateway-pending ] && echo ', NOT yet confirmed')"; else echo "gateway settings not applied"; fi
+	ip -4 -br addr show $UPLINK; ip route | grep -c "via $PEER" | sed 's/$/ routes via the core/'
+	nft list chain inet fw4 fx_mss 2>/dev/null | grep -c maxseg | sed 's/$/ segment-size rules loaded/'
+	nft list chain inet fw4 fx_noleak 2>/dev/null | sed -n 's/.*oifname \("[^"]*"\).*packets \([0-9]*\).*/inside-address packets stopped at \1: \2/p'
+	[ -n "$OSPF" ] && /usr/sbin/fx-ospf status
+	[ -n "$TUNNELS" ] && /usr/sbin/fx-tunnels status;;
+*) echo "usage: fx-gateway show|apply|confirm|revert|status"; exit 1;;
+esac

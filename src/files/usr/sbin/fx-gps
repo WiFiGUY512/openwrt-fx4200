@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-gps: what the router's GPS page (LuCI, under Status) reads and does about the modem's GPS receiver.
+#   look     the last listening session as JSON, from a file: it answers at once, also with the modem dead
+#   listen   listen for satellites for three minutes, apart from whoever asked. Nothing listens otherwise
+#   long     the same for fifteen minutes: a first position after a long silence can take that long
+#   stop     end the listening now
+#   nmea PORT|off   NMEA sentences for other programs to a UDP port on this router (1024 to 65535), or no more
+# The file says where the router is: only root reads it, and it is gone with a restart.
+F=/var/run/fx-gps.json
+P=/var/run/fx-gps.pid
+FOR=${FXGPS_SECONDS:-180}
+C=/usr/bin/chronyc
+CS=/var/run/fx-time/chronyd.sock
+
+# feeding: a listener for the time service keeps the file, and wrote it a moment ago.
+feeding() {
+	[ -s "$F" ] && grep -q '"feeding":true' "$F" && grep -q '"listening":true' "$F" && [ $(( $(date +%s) - $(date -r "$F" +%s) )) -lt 20 ]
+}
+
+# clock: what keeps the router's time and by which source, as JSON. From chronyd where it runs.
+clock() {
+	local t g
+	[ -S "$CS" ] && [ -x "$C" ] && t=$($C -h "$CS" -n -c tracking 2>/dev/null) && [ -n "$t" ] || {
+		# "ready": listing gps among the time candidates would work here
+		if [ -x /usr/sbin/chronyd ] && [ -r /lib/fx/time.sh ] && grep -q fx_time_start /etc/init.d/sysntpd 2>/dev/null; then
+			echo '{"daemon":"ntpd","ready":true}'
+		else
+			echo '{"daemon":"ntpd","ready":false}'
+		fi
+		return
+	}
+	g=$($C -h "$CS" -n -c sources 2>/dev/null | awk -F, '$3 == "GPS" { printf "\"gps_state\":\"%s\",\"gps_reach\":%d,\"gps_offset_ms\":%.3f,\"gps_error_ms\":%.3f,", $2, $6, $9 * 1000, $10 * 1000 }')
+	echo "$t" | awk -F, -v g="$g" '{ printf "{\"daemon\":\"chronyd\",%s\"source\":\"%s\",\"stratum\":%d,\"offset_ms\":%.3f,\"usual_ms\":%.3f,\"drift_ppm\":%.3f,\"error_ms\":%.3f}\n", g, $2, $3, $5 * 1000, $7 * 1000, $8, ($11 / 2 + $12) * 1000 }'
+}
+
+case $1 in
+look)
+	n=$(uci -q get system.ntp.gps_nmea_port); case "$n" in ''|*[!0-9]*) n=null;; esac
+	printf '{"now":%s,"nmea_port":%s,"clock":%s,"gps":' "$(date +%s)" "$n" "$(clock)"
+	if [ -s "$F" ]; then cat "$F"; else echo null; fi
+	echo '}'
+	;;
+listen|long)
+	[ "$1" = long ] && FOR=900
+	# As a time source (see /lib/fx/time.sh) the receiver listens all the time, and one listener is all it takes:
+	# it started anew once while two were listening.
+	feeding && { echo "it listens all the time: GPS is a time source"; exit 0; }
+	logger -t fx-gps "asked for on the page: listen for $FOR s" 2>/dev/null
+	# Not by "&": it would keep the web server's pipes, which waits for them to close and calls the click failed.
+	start-stop-daemon -S -b -m -p "$P" -x /usr/sbin/fx-loc -- status "$F" "$FOR" && echo started
+	;;
+stop)
+	feeding && { echo "it listens all the time: GPS is a time source. Take gps out of the time candidates to end that"; exit 0; }
+	start-stop-daemon -K -p "$P" -x /usr/sbin/fx-loc >/dev/null 2>&1
+	echo stopped
+	;;
+nmea)
+	# The setting sits beside the time candidates (see /lib/fx/time.sh): the one listener that feeds the time daemon
+	# sends the sentences too, so they flow only while gps is among the candidates.
+	case "$2" in
+	off) uci -q delete system.ntp.gps_nmea_port;;
+	''|*[!0-9]*|??????*) echo "the port is a number from 1024 to 65535, or off" >&2; exit 1;;
+	*) [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] || { echo "the port is a number from 1024 to 65535, or off" >&2; exit 1; }
+		uci set system.ntp.gps_nmea_port="$2";;
+	esac
+	uci commit system
+	# "reload" starts anew only what changed: the listener. The time daemon keeps running.
+	[ -n "$FXGPS_NO_RELOAD" ] || /etc/init.d/sysntpd reload >/dev/null 2>&1
+	logger -t fx-gps "NMEA for other programs: ${2}" 2>/dev/null
+	echo ok
+	;;
+*) echo "usage: fx-gps look | listen | long | stop | nmea PORT|off" >&2; exit 1;;
+esac

@@ -1,0 +1,8 @@
+{
+	"admin/status/messages": {
+		"title": "Messages",
+		"order": 4,
+		"action": { "type": "view", "path": "fx/sms" },
+		"depends": { "acl": [ "luci-app-fx-sms" ] }
+	}
+}

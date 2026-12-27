@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (C) 2026 Christopher Griffin
+/*
+ * Inseego Wavemaker FX4200: the board file for the first start of a mainline kernel on the unit.
+ * The same board, with every part whose driver has never run left switched off: the two 2.5G Ethernet
+ * MACs with their PHYs and PCS, the IPA data path and the modem processor. A first start is to answer
+ * one question, whether the kernel comes up, and nothing in it should be able to stop it on the way.
+ * Not for upstream: a test aid only.
+ */
+
+#include "sdx75-inseego-fx4200.dts"
+
+&ethernet0 {
+	status = "disabled";
+};
+
+&ethernet1 {
+	status = "disabled";
+};
+
+&ipa {
+	status = "disabled";
+};
+
+&remoteproc_mpss {
+	status = "disabled";
+};
+
+&serdes0 {
+	status = "disabled";
+};
+
+&serdes1 {
+	status = "disabled";
+};
+
+&xpcs0 {
+	status = "disabled";
+};
+
+&xpcs1 {
+	status = "disabled";
+};

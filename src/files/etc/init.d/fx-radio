@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Modem, packet engine, Wi-Fi and cellular at boot (fx-up), behind a latch: if two boots in a row
+# did not get through the bring-up, it is skipped until someone runs "/etc/init.d/fx-radio rearm".
+START=96
+STOP=10
+L=/etc/fx/radio-tries
+ready() { :; }
+boot() {
+	[ -e /etc/fx/radio-off ] && { ready; return 0; }
+	n=$(cat $L 2>/dev/null || echo 0)
+	[ "$n" -ge 2 ] && { echo "fx-radio: skipped after $n failed starts" > /dev/kmsg; ready; return 0; }
+	echo $((n+1)) > $L; sync
+	( /usr/sbin/fx-up >/tmp/fx-up.log 2>&1 </dev/null
+	  ready
+	  if grep -q "fx-up done" /tmp/fx-up.log; then
+		sleep 90
+		[ "$(cat /sys/class/remoteproc/remoteproc0/state)" = running ] && { echo 0 > $L; sync; echo "fx-radio: up" > /dev/kmsg; }
+	  fi ) >/dev/null 2>&1 </dev/null &
+}
+# Before a restart: take the open Wi-Fi driver out. With it loaded and its firmware crashed, a plain reboot
+# hung the unit (2026-12-24, battery had to come out); a healthy driver unloads in a second. If it will not
+# unload within 15 s, restart the hard way instead of hanging (a power-off then becomes a restart).
+shutdown() {
+	[ -d /sys/module/ath12k ] || return 0
+	( /usr/sbin/fx-wifi-open unload >/dev/null 2>&1 </dev/null & )
+	i=0; while [ -d /sys/module/ath12k ] && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
+	[ -d /sys/module/ath12k ] && { sync; echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger; }
+	return 0
+}
+rearm() { echo 0 > $L; sync; }
+EXTRA_COMMANDS="rearm"

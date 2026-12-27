@@ -1,0 +1,13 @@
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_mdio.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_mdio.c
+@@ -409,7 +409,9 @@
+ 			    priv->plat->interface == PHY_INTERFACE_MODE_USXGMII ||
+ 			    priv->plat->interface == PHY_INTERFACE_MODE_2500BASEX ||
+ 			    priv->plat->interface == PHY_INTERFACE_MODE_5GBASER) {
+-				devm_gpiod_put(priv->device, reset_gpio);
++				/* "snps,reset" is optional: nothing to give back when the board has none */
++				if (reset_gpio)
++					devm_gpiod_put(priv->device, reset_gpio);
+ 				reset_gpio = priv->plat->reset_phy1_gpio;
+ 				gpiod_set_value(reset_gpio, 1);
+ 

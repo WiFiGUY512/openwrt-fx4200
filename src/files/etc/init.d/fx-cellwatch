@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Cellular watcher (fx-cellwatch run): tries the cellular interface again after failures and says what it waits
+# for. Under procd so that it comes back if it ever dies. fx-up starts it, after the data path is set up.
+USE_PROCD=1
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/sbin/fx-cellwatch run
+	procd_set_param respawn 3600 10 0
+	procd_close_instance
+}

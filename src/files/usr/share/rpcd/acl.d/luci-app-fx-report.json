@@ -1,0 +1,21 @@
+{
+	"luci-app-fx-report": {
+		"description": "Make a file about the router's state for someone who helps, and fetch it",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-report state": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-report start": [ "exec" ],
+				"/usr/sbin/fx-report start full": [ "exec" ],
+				"/usr/sbin/fx-report start sealed": [ "exec" ],
+				"/usr/sbin/fx-report start full sealed": [ "exec" ],
+				"/var/run/fx-report/pass": [ "write" ],
+				"/usr/sbin/fx-report clean": [ "exec" ],
+				"/tmp/fx-report/*": [ "read" ]
+			}
+		}
+	}
+}

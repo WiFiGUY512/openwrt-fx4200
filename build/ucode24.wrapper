@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# OpenWrt 24.10's ucode beside this system's own (23.05), for programs that need modules 23.05 does not have
+# (uclient, digest, log, socket, struct). Everything it loads comes from this folder: its own libucode, libubox,
+# libubus, libuci, libuclient and mbedtls, and its own modules. The library path is given to the loader, not put
+# into the environment, so the programs it starts (uci, ubus, iw, ...) run with the system's libraries as always.
+# Use: put this folder first in the PATH of the one service that needs it, or call this file by its full name.
+D=${0%/*}; case "$D" in /*) ;; *) D=/opt/owrt-ucode24;; esac
+for L in /lib/ld-musl-*.so.1; do break; done
+exec "$L" --library-path "$D/lib" --argv0 ucode "$D/bin/ucode" -L "$D/lib/ucode/*.so" "$@"

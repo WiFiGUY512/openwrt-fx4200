@@ -1,0 +1,20 @@
+Subject: [PATCH 17/26] dt-bindings: net: qcom,ipa: Add SDX75
+
+Add a compatible for the IPA of the SDX75. It is IPA v6.0.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+
+ 1 file changed, 1 insertion(+), 0 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/net/qcom,ipa.yaml b/Documentation/devicetree/bindings/net/qcom,ipa.yaml
+--- a/Documentation/devicetree/bindings/net/qcom,ipa.yaml
++++ b/Documentation/devicetree/bindings/net/qcom,ipa.yaml
+@@ -51,6 +51,7 @@
+           - qcom,sdm845-ipa
+           - qcom,sdx55-ipa
+           - qcom,sdx65-ipa
++          - qcom,sdx75-ipa
+           - qcom,sm6350-ipa
+           - qcom,sm8350-ipa
+           - qcom,sm8550-ipa

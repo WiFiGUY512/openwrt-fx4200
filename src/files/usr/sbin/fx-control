@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-control: what the router's Cellular page (LuCI, under Status) reads and does. Each word stands alone, takes nothing
+# more, and answers at once: what takes longer goes on by itself, and "look" says how it does.
+#   look     the connection, what is being done, why it failed, the next try and the traffic check, as JSON.
+#            From files and netifd alone: it answers with the modem dead too
+#   radio    the SIM, carrier and signal (fx-cell status), asked of the modem: some seconds where it does not answer
+#   history  what happened, with times (the last 200 lines)
+#   retry    try the connection again now
+#   check    test over cellular alone whether the internet works
+#   modem    restart the modem, not the router
+IF=${FXCELL_IF:-wwan}
+RUN=/var/run/fx-cell
+JOBS=/var/run/fx-control	# JOBS/<name>: "pid started" of one that runs, then "done rc started" and what it said
+
+log() { logger -t fx-control "$1" 2>/dev/null; }
+
+# running NAME: that job still goes.
+running() {
+	local p t
+	read -r p t 2>/dev/null < "$JOBS/$1" || return 1
+	case $p in ''|*[!0-9]*) return 1;; esac
+	grep -q fx-control "/proc/$p/cmdline" 2>/dev/null
+}
+
+# job NAME COMMAND...: once at a time, apart from whoever asked for it.
+job() {
+	local n=$1; shift
+	mkdir -p "$JOBS"
+	running "$n" && { echo "already going"; return 0; }
+	log "asked for on the page: $n"
+	# Not by "&": it would keep the web server's pipes, which waits for them to close and calls the click failed.
+	start-stop-daemon -S -b -x /usr/sbin/fx-control -- job "$n" "$@"
+	echo "started"
+}
+
+work() {	# the job itself, in its own process
+	local n=$1 t=$(date +%s) out rc; shift
+	mkdir -p "$JOBS"
+	echo "$$ $t" > "$JOBS/$n"
+	out=$("$@" 2>&1 </dev/null | tail -1); rc=$?
+	printf 'done %s %s\n%s\n' "$(date +%s)" "$t" "$out" > "$JOBS/$n.new"
+	mv "$JOBS/$n.new" "$JOBS/$n"
+}
+
+look() {
+	local st up pending uptime autostart code= says= f n t a w now
+	. /usr/share/libubox/jshn.sh
+	now=$(date +%s)
+	st=$(ubus call network.interface.$IF status 2>/dev/null)
+	[ -n "$st" ] && {
+		json_load "$st"; json_get_vars up pending uptime autostart
+		# OpenWrt 23.05's jshn warns on stdout of what is not there, which would spoil the answer.
+		json_select errors >/dev/null 2>&1 && json_select 1 >/dev/null 2>&1 && {
+			json_get_var code code
+			json_select data >/dev/null 2>&1 && json_get_var says 1
+		}
+	}
+	json_init
+	json_add_string interface "$IF"
+	json_add_boolean there $([ -n "$st" ] && echo 1 || echo 0)
+	json_add_boolean up "${up:-0}"
+	json_add_boolean pending "${pending:-0}"
+	[ "$up" = 1 ] && json_add_int seconds "${uptime:-0}"
+	for f in "$RUN/$IF/families"; do [ -s "$f" ] && json_add_string connection "$(head -1 "$f")"; done
+	[ -s "$RUN/now" ] && json_add_string doing "$(head -1 "$RUN/now")"
+	[ "$up" != 1 ] && [ -n "$code" ] && {
+		json_add_object why
+		json_add_string code "$code"
+		json_add_string says "$says"
+		json_close_object
+		[ -s "$RUN/last" ] && read -r t a < "$RUN/last" && json_add_int tried $((now-t))
+	}
+	[ -s "$RUN/watch" ] && json_add_string retry "$(head -1 "$RUN/watch")"
+	# The check's answer: "when yes|no why".
+	[ -s "$RUN/verdict" ] && {
+		read -r t a w < "$RUN/verdict"
+		json_add_object verdict
+		json_add_string works "$a"
+		json_add_string says "$w"
+		json_add_int ago $((now-t))
+		json_close_object
+	}
+	json_add_object jobs
+	for n in retry check modem; do
+		[ -s "$JOBS/$n" ] || continue
+		json_add_object $n
+		if running $n; then
+			read -r t a < "$JOBS/$n"
+			json_add_boolean running 1
+			json_add_int ago $((now-a))
+		else
+			read -r a t w < "$JOBS/$n"
+			json_add_boolean running 0
+			[ "$a" = done ] && json_add_int ago $((now-t))
+			json_add_string says "$(sed -n 2p "$JOBS/$n")"
+		fi
+		json_close_object
+	done
+	json_close_object
+	json_add_string clock "$(date '+%Y-%m-%d %H:%M:%S')"
+	json_add_int uptime "$(cut -d. -f1 /proc/uptime)"
+	json_dump
+}
+
+case $1 in
+look) look;;
+radio) FXCELL_ASK_WAIT=4 /usr/sbin/fx-cell status;;
+history) { cat /etc/fx/cell-history.old /etc/fx/cell-history; } 2>/dev/null | tail -200;;
+retry) job retry ifup "$IF";;
+check) job check /usr/sbin/fx-cellcheck run "$IF";;
+modem) job modem /usr/sbin/fx-modem restart;;
+job) shift; [ $# -ge 2 ] && work "$@";;
+*) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 1;;
+esac

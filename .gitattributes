@@ -1,0 +1,4 @@
+# Everything here runs on Linux: keep line endings as they are, on every checkout.
+* text=auto eol=lf
+*.patch -text
+*.diff -text

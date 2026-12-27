@@ -1,0 +1,10 @@
+--- a/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
++++ b/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
+@@ -38,6 +38,7 @@
+               - qcom,apss-wdt-sdm845
+               - qcom,apss-wdt-sdx55
+               - qcom,apss-wdt-sdx65
++              - qcom,apss-wdt-sdx75
+               - qcom,apss-wdt-sm6115
+               - qcom,apss-wdt-sm6350
+               - qcom,apss-wdt-sm8150

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Load Qualcomm's packet engine (IPA) the way stock does. Wi-Fi (and later cellular) crash the kernel without it.
+[ -d /sys/module/ipam ] && exit 0
+M=/lib/modules/ipa
+for m in gsim ipam ipanetm rndisipam ecmipam ipa_clientsm; do [ -e $M/$m.ko ] && insmod $M/$m.ko; done
+i=0; while [ $i -lt 10 ] && [ ! -e /dev/ipa ]; do sleep 1; i=$((i+1)); done
+[ -e /dev/ipa ] && echo ipsec > /dev/ipa

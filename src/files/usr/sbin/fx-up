@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Whole radio bring-up in the order that works: modem helpers, packet engine, modem, engine config service, Wi-Fi.
+# Run detached: fx-up >/tmp/fx-up.log 2>&1 </dev/null &
+set -x
+touch /tmp/fx-starting
+trap "rm -f /tmp/fx-starting" EXIT
+/usr/sbin/fx-modem-helpers
+/usr/sbin/fx-ipa-up
+sleep 3
+/usr/sbin/fx-modem-up || exit 1
+i=0; while [ $i -lt 40 ] && [ "$(cat /sys/class/remoteproc/remoteproc0/state)" != running ]; do sleep 1; i=$((i+1)); done
+sleep 3
+mkdir -p /var/run/data/ipa /dev/socket/data/ipa /tmp/data_ipa /data/misc/ipa /data/data_ipa
+start-stop-daemon -S -b -x /usr/sbin/fx-stock -- /usr/bin/ipacm >/dev/null 2>&1 </dev/null
+sleep 2
+[ -e /etc/fx/gateway-on ] && /usr/sbin/fx-tunnels up      # before Wi-Fi, so its networks find their bridges
+/usr/sbin/fx-wifi-up
+echo fx-up done
+# The data path must be known to the modem and the packet engine before any session (says why if it cannot).
+/usr/sbin/fx-datapath up >/tmp/fx-datapath.log 2>&1 </dev/null
+# Cellular: an ordinary OpenWrt interface (proto qrtr); fx-cellwatch tries again after failures and says what it waits for.
+[ -e /etc/fx/simtest-armed ] || ifup wwan      # fx-simtest keeps the radio off until its recorder runs
+# under procd (it restarts the watcher if it dies); a copy started by hand keeps running, no second one
+pgrep -f 'fx-cellwatch run' >/dev/null || /etc/init.d/fx-cellwatch start

@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# FX4200 safety. Ten minutes after boot: if the system is healthy (LAN address up and SSH service running)
+# re-arm the bootloader's own fallback counter for the next boots; if not, go back to the stock slot.
+# /tmp/fx-keep forces "healthy"; /tmp/fx-fail forces the return to stock.
+START=00
+boot() {
+	( sleep 600
+	  ok=0
+	  ip -4 addr show br-lan 2>/dev/null | grep -q "inet " && pidof dropbear >/dev/null && ok=1
+	  [ -e /tmp/fx-keep ] && ok=1
+	  [ -e /tmp/fx-fail ] && ok=0
+	  if [ $ok = 1 ]; then
+		[ "$(/usr/sbin/fx-abctl --boot_slot | head -1)" = "_b" ] && /usr/sbin/fx-abctl --set_active 1
+		echo "fx-deadman: healthy, fallback counter re-armed" > /dev/kmsg
+		exit 0
+	  fi
+	  echo "fx-deadman: not healthy, returning to stock slot" > /dev/kmsg
+	  /usr/sbin/fx-abctl --set_active 0
+	  sync; reboot; sleep 20; reboot -f ) >/dev/null 2>&1 &
+}

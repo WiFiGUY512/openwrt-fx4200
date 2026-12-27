@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# Qualcomm helper services the modem waits for while it starts (stock S03..S12), run plainly as root.
+/usr/sbin/fx-users
+M=/lib/modules
+for k in smem-mailbox smcinvoke; do [ -d /sys/module/$(echo $k | tr - _) ] || insmod $M/$k.ko 2>/dev/null; done
+mkdir -p /persist /data /dev/socket /var/run/diag
+grep -q " /persist " /proc/mounts || mount -t ubifs -o ro ubi0:persist /persist
+/usr/sbin/fx-data
+/usr/sbin/fx-byname
+for p in /usr/sbin/tftp_server /usr/sbin/rmt_storage /usr/bin/time_daemon /usr/bin/diag-router /usr/bin/qseecomd; do
+	n=$(basename $p); pidof $n >/dev/null && continue
+	[ -n "$1" ] && [ "$1" != "$n" ] && continue
+	[ -x $p ] && start-stop-daemon -S -b -x $p >/dev/null 2>&1 </dev/null
+done

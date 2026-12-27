@@ -1,0 +1,15 @@
+{
+	"luci-app-fx-radio": {
+		"description": "See the cellular carriers, the cell and the modem on the Cellular page",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-radio json": [ "exec" ],
+				"/usr/sbin/fx-radio modem": [ "exec" ],
+				"/usr/sbin/fx-radio identity": [ "exec" ],
+				"/usr/sbin/fx-signal show 180": [ "exec" ],
+				"/usr/sbin/fx-signal show 1440": [ "exec" ],
+				"/usr/sbin/fx-signal show hours": [ "exec" ]
+			}
+		}
+	}
+}

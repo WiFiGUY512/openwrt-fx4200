@@ -1,0 +1,103 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-usage: how much data went over the cellular connection, day by day, kept through restarts.
+#   fx-usage run                 the keeper (started by /etc/init.d/fx-usage): counts every 5 minutes
+#   fx-usage tick | flush        count once now | and write the running day to flash
+#   fx-usage show                JSON for the page: the days kept, the running day, the settings
+#   fx-usage set cycle DAY       the day of the month on which the plan's month starts (1 to 28)
+#   fx-usage set limit GB|none   the plan's monthly allowance, for the bar on the page; nothing acts on it
+# The kernel counts the bytes on the cellular device since that device came up, and starts at 0 again when the router
+# or the modem restarts. What is kept here is therefore the sum of the steps between two readings; a count lower than
+# the one read before is a new start and counts whole. Up to 5 minutes of traffic before a sudden loss of power are
+# not counted. It counts everything on the device, the router's own traffic included, and it is the router's count,
+# not the carrier's: theirs may differ by what they do not bill or bill in other units.
+# Days are the router's local days. Kept: /etc/fx/usage, one line a day (date, bytes down, bytes up), rewritten when
+# the hour changes and when the keeper stops, not at every count (flash). The running day is in /var/run/fx-usage.
+KEEP=${FXUSAGE_KEEP:-/etc/fx/usage}; CONF=${FXUSAGE_CONF:-/etc/fx/usage.conf}; RUN=${FXUSAGE_RUN:-/var/run/fx-usage}
+NET=${FXUSAGE_NET:-/sys/class/net}; DAYS=400; EVERY=${FXUSAGE_EVERY:-300}
+now_day() { date ${FXUSAGE_NOW:+-d "$FXUSAGE_NOW"} +%F; }
+now_hour() { date ${FXUSAGE_NOW:+-d "$FXUSAGE_NOW"} +%F-%H; }
+device() {
+	local d=$FXUSAGE_DEV
+	[ -n "$d" ] || d=$(ifstatus wwan 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	echo "${d:-rmnet_data0}"
+}
+num() { case "$1" in ''|*[!0-9]*) echo 0;; *) echo "$1";; esac; }
+# today's totals so far, from the running file or, at the first count after a start, from the line kept on flash
+load_day() {
+	D=; DRX=0; DTX=0
+	[ -f $RUN/day ] && read D DRX DTX < $RUN/day
+	if [ -z "$D" ]; then
+		D=$(now_day); set -- $(grep "^$D " $KEEP 2>/dev/null | tail -1); DRX=$(num "$2"); DTX=$(num "$3")
+	fi
+	DRX=$(num "$DRX"); DTX=$(num "$DTX")
+}
+# the step since the last reading: SRX STX (and the counters read: DEV RX TX, empty RX when the device is not there)
+step() {
+	local ldev lrx ltx
+	DEV=$(device); SRX=0; STX=0; RX=; TX=
+	[ -r $NET/$DEV/statistics/rx_bytes ] || return 1
+	RX=$(num "$(cat $NET/$DEV/statistics/rx_bytes)"); TX=$(num "$(cat $NET/$DEV/statistics/tx_bytes)")
+	if [ -f $RUN/last ] && read ldev lrx ltx < $RUN/last && [ "$ldev" = "$DEV" ] && [ "$RX" -ge "$(num "$lrx")" ] && [ "$TX" -ge "$(num "$ltx")" ]; then
+		SRX=$((RX - $(num "$lrx"))); STX=$((TX - $(num "$ltx")))
+	else
+		SRX=$RX; STX=$TX          # a new start of the device (or of the router): all of it is new
+	fi
+}
+flush() {
+	load_day
+	mkdir -p "$(dirname $KEEP)"
+	{ grep -v "^$D " $KEEP 2>/dev/null | grep '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9]* [0-9]*$'; echo "$D $DRX $DTX"; } | sort | tail -n $DAYS > $KEEP.new && mv $KEEP.new $KEEP
+	now_hour > $RUN/flushed
+}
+tick() {
+	local today
+	mkdir -p $RUN
+	load_day; today=$(now_day)
+	step || { [ -f $RUN/day ] || echo "$D $DRX $DTX" > $RUN/day; return 0; }
+	if [ "$D" != "$today" ]; then          # the day changed: the old one goes to flash as it stands, the step to the new one
+		echo "$D $DRX $DTX" > $RUN/day; flush
+		D=$today; DRX=0; DTX=0; rm -f $RUN/flushed          # and the new day gets its line at once
+	fi
+	DRX=$((DRX + SRX)); DTX=$((DTX + STX))
+	echo "$D $DRX $DTX" > $RUN/day.new && mv $RUN/day.new $RUN/day
+	echo "$DEV $RX $TX" > $RUN/last.new && mv $RUN/last.new $RUN/last
+	[ "$(cat $RUN/flushed 2>/dev/null)" = "$(now_hour)" ] || flush
+}
+conf() { CYCLE=1; LIMIT=; [ -r $CONF ] && . $CONF; case "$CYCLE" in ''|*[!0-9]*) CYCLE=1;; esac; [ "$CYCLE" -ge 1 ] && [ "$CYCLE" -le 28 ] || CYCLE=1; case "$LIMIT" in *[!0-9]*) LIMIT=;; esac; }
+case "$1" in
+run)
+	trap 'tick; flush; exit 0' TERM INT
+	while :; do tick; sleep $EVERY & wait $!; done;;
+tick) tick;;
+flush) tick; flush;;
+show)
+	# reads only: the running day plus the step since the keeper's last count, nothing written
+	load_day; step; today=$(now_day); conf
+	[ "$D" = "$today" ] || { DRX=0; DTX=0; }
+	printf '{"device":"%s","there":%s,"today":"%s","cycle_day":%s,"limit_gb":%s,"keeper":%s,"days":[' "$DEV" "$([ -n "$RX" ] && echo true || echo false)" "$today" "$CYCLE" "${LIMIT:-null}" "$([ -f $RUN/last ] && echo true || echo false)"
+	{ grep -v "^$today " $KEEP 2>/dev/null | grep '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9]* [0-9]*$'; echo "$today $((DRX + SRX)) $((DTX + STX))"; } | sort | tail -n $DAYS |
+		awk '{ printf "%s{\"date\":\"%s\",\"rx\":%s,\"tx\":%s}", (NR > 1 ? "," : ""), $1, $2, $3 }'
+	echo ']}';;
+brief)
+	# one line for the front screen: today's bytes, the plan month's so far, the allowance in GB or "-". Reads only.
+	load_day; step; today=$(now_day); conf
+	[ "$D" = "$today" ] || { DRX=0; DTX=0; }
+	{ grep -v "^$today " $KEEP 2>/dev/null | grep '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9]* [0-9]*$'; echo "$today $((DRX + SRX)) $((DTX + STX))"; } |
+		awk -v today="$today" -v cycle="$CYCLE" -v limit="${LIMIT:--}" 'BEGIN { split(today, p, "-"); y = p[1] + 0; m = p[2] + 0
+				if (p[3] + 0 < cycle + 0) { m--; if (m < 1) { m = 12; y-- } }
+				start = sprintf("%04d-%02d-%02d", y, m, cycle) }
+			$1 == today { day = $2 + $3 } ($1 >= start && $1 <= today) { month += $2 + $3 }
+			END { printf "%.0f %.0f %s\n", day, month, limit }';;
+set)
+	conf
+	case "$2" in
+	cycle) case "$3" in ''|*[!0-9]*) echo "the day must be a number from 1 to 28" >&2; exit 1;; esac
+		[ "$3" -ge 1 ] && [ "$3" -le 28 ] || { echo "the day must be a number from 1 to 28" >&2; exit 1; }; CYCLE=$3;;
+	limit) case "$3" in none|'') LIMIT=;; *[!0-9]*) echo "the allowance is whole gigabytes, or none" >&2; exit 1;; *) [ ${#3} -le 6 ] || { echo "that is too much" >&2; exit 1; }; LIMIT=$3;; esac;;
+	*) echo "set cycle DAY | set limit GB|none" >&2; exit 1;;
+	esac
+	mkdir -p "$(dirname $CONF)"; printf 'CYCLE=%s\nLIMIT=%s\n' "$CYCLE" "$LIMIT" > $CONF.new && mv $CONF.new $CONF; echo "ok";;
+*) echo "usage: fx-usage run | tick | flush | show | brief | set cycle DAY | set limit GB|none" >&2; exit 1;;
+esac

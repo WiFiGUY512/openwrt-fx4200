@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-clat: the rewritten (IPv6) half of IPv4-over-IPv6 traffic passes between the translator's namespace and the
+# cellular connection. Nothing else uses the device clat0.
+iifname "clat0" meta nfproto ipv6 counter accept comment "fx-clat: translated traffic out"
+oifname "clat0" meta nfproto ipv6 counter accept comment "fx-clat: translated traffic back"

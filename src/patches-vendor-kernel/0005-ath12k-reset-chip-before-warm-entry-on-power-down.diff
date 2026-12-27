@@ -1,0 +1,17 @@
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -336,6 +336,14 @@
+ 	}
+ 
+ 	ath12k_mhi_clear_vector(ab);
++
++	/* Powering down: the firmware is still running here, and it answers
++	 * a write to WLAON_WARM_SW_ENTRY with DMA into buffers that were
++	 * unmapped when MHI was powered off. Stop the chip first.
++	 */
++	if (!power_on)
++		ath12k_pci_soc_global_reset(ab);
++
+ 	ath12k_pci_clear_dbg_registers(ab);
+ 	ath12k_pci_soc_global_reset(ab);
+ 	ath12k_mhi_set_mhictrl_reset(ab);

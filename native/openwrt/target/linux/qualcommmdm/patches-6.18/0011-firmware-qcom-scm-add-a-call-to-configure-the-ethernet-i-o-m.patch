@@ -1,0 +1,114 @@
+Subject: [PATCH 11/26] firmware: qcom: scm: Add a call to configure the Ethernet I/O macro
+
+On the SDX75 the I/O macro block of the EMAC wrapper is not accessible
+to the non-secure world. The firmware programs it for an interface mode
+and a link speed on request.
+
+Add the call. The interface mode is passed in the numbering the
+firmware expects, which is not that of phy_interface_t: add constants
+for SGMII and 2500BASE-X.
+
+---
+Build-tested only (compiles, checkpatch, dt_binding_check, dtbs_check). Not yet run on hardware.
+The call and its arguments are those of the downstream driver; the log of a running unit shows
+them (speed 10 and mode 4 at probe, speed 2500 and mode 22 on a 2.5G link). Its user is
+"net: stmmac: dwmac-qcom-ethqos: Add support for SDX75".
+
+ 3 files changed, 66 insertions(+), 0 deletions(-)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -112,6 +112,8 @@
+ 
+ #define QCOM_SCM_SVC_INFO		0x06
+ #define QCOM_SCM_INFO_IS_CALL_AVAIL	0x01
++#define QCOM_SCM_INFO_ETHQOS_CONFIG	0x0d
++#define QCOM_SCM_ETHQOS_POR_SIZE	0x200
+ 
+ #define QCOM_SCM_SVC_MP				0x0c
+ #define QCOM_SCM_MP_RESTORE_SEC_CFG		0x02
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -1788,6 +1788,60 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_gpu_init_regs);
+ 
++/**
++ * qcom_scm_ethqos_configure_available() - Check if the Ethernet I/O macro
++ *					    can be configured by the firmware
++ *
++ * Return: true if qcom_scm_ethqos_configure() can be used.
++ */
++bool qcom_scm_ethqos_configure_available(void)
++{
++	return __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_INFO,
++					    QCOM_SCM_INFO_ETHQOS_CONFIG);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_ethqos_configure_available);
++
++/**
++ * qcom_scm_ethqos_configure() - Configure the I/O macro of an Ethernet MAC
++ * @base: physical address of the I/O macro register block
++ * @speed: link speed in Mbps
++ * @mode: interface mode, one of QCOM_SCM_ETHQOS_MODE_*
++ *
++ * On platforms where the I/O macro block of the EMAC wrapper is not
++ * accessible to the non-secure world, the firmware programs it for the
++ * requested interface mode and speed. The call also takes a buffer of
++ * register reset values; an empty one keeps the firmware's own.
++ *
++ * Return: 0 on success; -errno on failure.
++ */
++int qcom_scm_ethqos_configure(phys_addr_t base, u32 speed, u32 mode)
++{
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_INFO,
++		.cmd = QCOM_SCM_INFO_ETHQOS_CONFIG,
++		.arginfo = QCOM_SCM_ARGS(5, QCOM_SCM_VAL, QCOM_SCM_VAL,
++					 QCOM_SCM_VAL, QCOM_SCM_RO,
++					 QCOM_SCM_VAL),
++		.args[0] = base,
++		.args[1] = speed,
++		.args[2] = mode,
++		.args[4] = QCOM_SCM_ETHQOS_POR_SIZE,
++		.owner = ARM_SMCCC_OWNER_SIP,
++	};
++
++	void *buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							QCOM_SCM_ETHQOS_POR_SIZE,
++							GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	memset(buf, 0, QCOM_SCM_ETHQOS_POR_SIZE);
++	desc.args[3] = qcom_tzmem_to_phys(buf);
++
++	return qcom_scm_call(__scm->dev, &desc, NULL);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_ethqos_configure);
++
+ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
+ {
+ 	struct device_node *tcsr;
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -162,6 +162,16 @@
+ 
+ int qcom_scm_gpu_init_regs(u32 gpu_req);
+ 
++/*
++ * Interface modes of qcom_scm_ethqos_configure(). The values are those the
++ * firmware expects, not those of phy_interface_t.
++ */
++#define QCOM_SCM_ETHQOS_MODE_SGMII	4
++#define QCOM_SCM_ETHQOS_MODE_2500BASEX	22
++
++bool qcom_scm_ethqos_configure_available(void);
++int qcom_scm_ethqos_configure(phys_addr_t base, u32 speed, u32 mode);
++
+ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
+ 			       u64 ipfn_and_s_perm_flags, u64 size_and_flags,
+ 			       u64 ns_vmids, u64 *handle);

@@ -1,0 +1,15 @@
+{
+	"luci-app-fx-speed": {
+		"description": "See the speed readings of the cellular connection, and take one",
+		"read": {
+			"file": {
+				"/usr/sbin/fx-speed show": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/fx-speed start": [ "exec" ]
+			}
+		}
+	}
+}

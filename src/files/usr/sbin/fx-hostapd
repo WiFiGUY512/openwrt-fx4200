@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# The hostapd (or wpa_supplicant, by the name this is called as) that fx-wifi-open runs on the open driver.
+# On a kernel started with fxwifi=open this file is mounted over /usr/sbin/hostapd and /usr/sbin/wpa_supplicant
+# (fx-wifi-open load), so that LuCI, which asks "/usr/sbin/hostapd -vsae", "-v11ax" ... what the build can do,
+# asks the build that really runs and offers WPA3 and the rest. Qualcomm's own programs stay in place underneath
+# for kernels that run Qualcomm's stack.
+n=${0##*/}; case "$n" in wpa_supplicant) ;; *) n=hostapd;; esac
+for h in $(cat /etc/fx/wifi-hostapd 2>/dev/null) /opt/owrt-wpad24 /opt/owrt-wpad; do
+	[ -x $h/$n ] || continue
+	[ -d $h/lib ] && export LD_LIBRARY_PATH=$h/lib
+	exec $h/$n "$@"
+done
+echo "fx-hostapd: no OpenWrt $n under /opt" >&2; exit 127

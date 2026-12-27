@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# OpenWrt's openssl command with its own libraries, kept apart under /opt/ossl so that they do not replace the
+# stock libcrypto the Qualcomm tools were built for. A native build needs none of this: there it is plain openssl.
+exec env LD_LIBRARY_PATH=/opt/ossl/usr/lib OPENSSL_CONF=/opt/ossl/etc/ssl/openssl.cnf /opt/ossl/usr/bin/openssl "$@"

@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Christopher Griffin
+# fx-modem status | restart | copy
+#   status:  the modem processor's state and its operating mode.
+#   restart: restart only the modem, not the router. The kernel tells the modem first, so it saves its
+#            settings; it comes back in the mode "shutting-down" and has to be told "online" again.
+#            The cellular link drops for about 15 s; Wi-Fi and Ethernet carry on.
+#   copy:    the modem's settings store (efs2), raw, on standard output.
+# The modem's own "reset" request (QMI operating mode reset, or AT+CFUN=1,1) does not restart it
+# here: Inseego's software acted on that request and ours has nothing that does. It leaves the modem
+# "offline" and refusing "online"; "fx-modem restart" is the way out of that too.
+R=/sys/class/remoteproc/remoteproc0
+mode() { /usr/sbin/fx-qmi --dms-get-operating-mode 2>/dev/null | sed -n "s/.*Mode: '\(.*\)'.*/\1/p"; }
+case "$1" in
+status|"")
+	echo "processor $(cat $R/state)  mode $(mode)";;
+restart)
+	[ -e /tmp/fx-starting ] && { echo "the router is still starting"; exit 1; }
+	mkdir /tmp/fx-modem.lock 2>/dev/null || { echo "a modem restart is already running"; exit 1; }
+	trap "rmdir /tmp/fx-modem.lock" EXIT
+	if [ "$(cat $R/state)" = running ]; then
+		echo stop > $R/state || { echo "stop refused"; exit 1; }
+		i=0; while [ $i -lt 30 ] && [ "$(cat $R/state)" != offline ]; do sleep 1; i=$((i+1)); done
+		[ "$(cat $R/state)" = offline ] || { echo "the modem did not stop (state $(cat $R/state))"; exit 1; }
+		sleep 2
+	fi
+	/usr/sbin/fx-modem-up || { echo "start failed"; exit 1; }
+	i=0; while [ $i -lt 40 ] && [ "$(cat $R/state)" != running ]; do sleep 1; i=$((i+1)); done
+	[ "$(cat $R/state)" = running ] || { echo "the modem did not start (state $(cat $R/state))"; exit 1; }
+	i=0; m=; while [ $i -lt 30 ]; do m=$(mode); [ -n "$m" ] && break; sleep 2; i=$((i+2)); done
+	[ -n "$m" ] || { echo "the modem started but does not answer"; exit 1; }
+	i=0; while [ $i -lt 5 ] && [ "$m" != online ]; do
+		/usr/sbin/fx-qmi --dms-set-operating-mode=online >/dev/null 2>&1; sleep 2; m=$(mode); i=$((i+1))
+	done
+	# The data path must be known to the modem and the packet engine before any session (says why if it cannot).
+	/usr/sbin/fx-datapath up >/tmp/fx-datapath.log 2>&1 </dev/null
+	# Cellular: an ordinary OpenWrt interface (proto qrtr); fx-cellwatch tries again after failures and says what it waits for.
+	ifup wwan
+	pgrep -f 'fx-cellwatch run' >/dev/null || (/usr/sbin/fx-cellwatch run >/dev/null 2>&1 </dev/null &)
+	echo "processor $(cat $R/state)  mode $m"
+	[ "$m" = online ];;
+copy)
+	m=$(grep -w '"efs2"' /proc/mtd | sed 's/^mtd//; s/:.*//'); [ -n "$m" ] || { echo "no efs2 partition" >&2; exit 1; }
+	dd if=/dev/mtd${m}ro bs=1M 2>/dev/null;;
+*) echo "usage: fx-modem status|restart|copy"; exit 1;;
+esac
